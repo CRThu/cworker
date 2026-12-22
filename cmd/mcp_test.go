@@ -19,12 +19,14 @@ func TestCmd_MCPLifecycle(t *testing.T) {
 	prevBind := mcpBindAddr
 	prevRestart := mcpRestart
 	prevRedirects := mcpClientRedirectURIs
+	prevAllowAny := mcpAllowAnyRedirectURI
 	t.Cleanup(func() {
 		mcpDataDir = prevDataDir
 		mcpPublicURL = prevPublicURL
 		mcpBindAddr = prevBind
 		mcpRestart = prevRestart
 		mcpClientRedirectURIs = prevRedirects
+		mcpAllowAnyRedirectURI = prevAllowAny
 	})
 
 	// 0. 确认 sibling 命令的 --bind 未互相覆盖默认值
@@ -63,7 +65,13 @@ func TestCmd_MCPLifecycle(t *testing.T) {
 		t.Fatalf("expected ENABLED in status, got %s", out.String())
 	}
 
-	// 3. client add（带 --redirect-uri 白名单）
+	// 3. client add（无 --redirect-uri 且未显式 --allow-any-redirect-uri 必须拒绝）
+	mcpClientRedirectURIs = nil
+	mcpAllowAnyRedirectURI = false
+	if err := mcpClientAddCmd.RunE(mcpClientAddCmd, []string{"gemini"}); err == nil {
+		t.Fatal("expected error when neither --redirect-uri nor --allow-any-redirect-uri provided")
+	}
+	// 带 --redirect-uri 白名单创建
 	out.Reset()
 	mcpClientRedirectURIs = []string{"https://gemini.google.com/oauth/callback"}
 	mcpClientAddCmd.SetOut(&out)
@@ -124,5 +132,23 @@ func TestCmd_MCPLifecycle(t *testing.T) {
 	}
 	if mcpEnableCmd.Flags().Lookup("bind").DefValue != mcpserver.DefaultBindAddr || mcpServeCmd.Flags().Lookup("bind").DefValue != "" {
 		t.Fatalf("unexpected bind flag defaults: enable=%q serve=%q", mcpEnableCmd.Flags().Lookup("bind").DefValue, mcpServeCmd.Flags().Lookup("bind").DefValue)
+	}
+}
+
+func TestFirewallPortHelpers(t *testing.T) {
+	if got := resolveFirewallPorts(0, 0); got != "19000" {
+		t.Fatalf("got %q, want 19000", got)
+	}
+	if got := resolveFirewallPorts(19000, 19002); got != "19000,19002" {
+		t.Fatalf("got %q, want 19000,19002", got)
+	}
+	if got := resolveFirewallPorts(19002, 19002); got != "19002" {
+		t.Fatalf("duplicate port should dedupe, got %q", got)
+	}
+	if p, loop, err := parseBindPort("127.0.0.1:19002"); err != nil || p != 19002 || !loop {
+		t.Fatalf("unexpected parseBindPort(loopback): p=%d loop=%v err=%v", p, loop, err)
+	}
+	if p, loop, err := parseBindPort("0.0.0.0:29002"); err != nil || p != 29002 || loop {
+		t.Fatalf("unexpected parseBindPort(non-loopback): p=%d loop=%v err=%v", p, loop, err)
 	}
 }

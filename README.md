@@ -209,20 +209,20 @@ cw ui
 | `cw node add <name> [target] [--token xxx]` | 登记新节点至本地账本（省略 `target` 时自动推导为 `<name>:19000`） |
 | `cw node rm <name>` | 从已知节点账本中注销节点 |
 | `cw worker [--port port]` | 前台启动节点服务（适用于临时调试排查） |
-| `cw service install [--port port]` | 部署至 `~/.cworker/bin`、放行防火墙并注册系统服务（需管理员权限） |
+| `cw service install [--port port]` | 部署至 `~/.cworker/bin`、放行 TCP `<port>,19002` 防火墙（读 `mcp.json` 自定义端口）并注册系统服务（需管理员权限） |
 | `cw service uninstall` | 卸载系统服务并复原防火墙与环境变量（需管理员权限） |
 | `cw service start / stop / restart / status` | Windows 系统服务生命周期启停、重启与状态查询（需管理员权限） |
-| `cw mcp enable --public-url <https://origin> [--bind host:port] [--restart]` | 开启内建远端 MCP 服务（默认监听 `127.0.0.1:19002`，写入 `~/.cworker/mcp.json`；Docker Caddy 反代需显式指定 `--bind 0.0.0.0:19002` 并配防火墙） |
+| `cw mcp enable --public-url <https://origin> [--bind host:port] [--restart]` | 开启内建远端 MCP 服务（默认监听 `127.0.0.1:19002`，写入 `~/.cworker/mcp.json`；非回环 `--bind` 会尝试同步防火墙端口，无管理员权限时打印 `netsh` 命令） |
 | `cw mcp disable [--restart]` | 关闭远端 MCP 开关（保留已有客户端凭证） |
 | `cw mcp status` | 查看当前节点 MCP 配置与开关状态 |
 | `cw mcp serve [--bind host:port]` | 前台临时启动 MCP 服务（适合本地调试；服务已启用时打印端口冲突提示） |
-| `cw mcp client add <label> [--redirect-uri <url>]` | 生成 OAuth 2.1 `client_id` / `client_secret`（密钥仅本次明文输出，落盘 SHA-256 哈希，即时生效免重启） |
+| `cw mcp client add <label> --redirect-uri <url>` | 生成 OAuth 2.1 `client_id` / `client_secret`（默认要求至少一个 `--redirect-uri`，首次调试可显式传 `--allow-any-redirect-uri`；密钥仅本次明文输出，落盘 SHA-256 哈希，即时生效免重启） |
 | `cw mcp client list` / `cw mcp client remove <label-or-id>` | 列出已登记 OAuth 客户端 / 移除客户端并立即吊销其全部 Token（即时生效免重启） |
 
 ### 2. 任务调度与进程控制
 | 命令 | 说明 |
 | :--- | :--- |
-| `cw run [-n node] [-w] [-c] [-s shell] [--dir dir] [--name name] [--token xxx] [--] <cmd>` | 派发任务；默认异步后台执行；`-w` 同步阻塞并对齐 ExitCode，`-c` 执行完自毁清理（合写即 `-wc`）；`-s, --shell` 指定外壳（`cmd`(默认)、`pwsh`、`powershell`、`bash`）；支持 `--` 隔离透传复杂参数与内部双引号 |
+| `cw run [-n node] [-w] [-c] [-s shell] [--user[=<name>]] [--dir dir] [--name name] [--token xxx] [--] <cmd>` | 派发任务；默认异步 `SYSTEM`；`--user` 切至唯一活跃登录用户（UAC 管理员默认受限令牌，多用户用 `--user=<name>`，绝不回退 `SYSTEM`）；`-wc` 同步并清理；`-s` 指定外壳；`--` 保真透传参数 |
 | `cw ps [-n node] [--all] [--limit <n>]` | 查询任务运行状态与资源占用；`RUNNING` 优先置顶，默认展示最近 20 条，`--all` 展开全部 |
 | `cw clean [[<node>:]<job_id>] [--days <n> \| --all] [-n node] [-y]` | 清理已终态任务及其磁盘日志；支持单任务精准清理与批量清空；正在运行的任务严格受保护 |
 | `cw kill [<node>:]<job_id> [-n node]` | 终止任务并销毁整棵进程树（Win32 Job Object 内核治理，支持 `node:job_id` 定向查杀） |
@@ -317,7 +317,7 @@ cworker/
 ## 🛠️ 构建与开发
 
 ### 环境依赖
-* **Go**：1.21+（后端与统一单二进制编译）
+* **Go**：1.26+（与 `go.mod` 一致，后端与统一单二进制编译）
 * **Bun**：1.0+（前端 SPA 现代化构建与 Vitest 驱动）
 
 使用仓库内置构建脚本即可完成日常开发流：

@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"cworker/pkg/client"
+	"cworker/pkg/process"
 	"cworker/pkg/protocol"
 	"cworker/pkg/worker"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -207,7 +208,7 @@ func connectMCPViaOAuth(t *testing.T, srv *Server) (*mcp.ClientSession, *httptes
 	if _, err := srv.configStore.Enable(ts.URL, "127.0.0.1:0"); err != nil {
 		t.Fatalf("enable failed: %v", err)
 	}
-	gen, err := srv.configStore.AddClient("test-client")
+	gen, err := srv.configStore.AddClient("test-client", AddClientOptions{RedirectURIs: []string{"https://gemini.google.com/oauth/callback"}})
 	if err != nil {
 		t.Fatalf("add client failed: %v", err)
 	}
@@ -778,5 +779,55 @@ func TestMCPServer_IntegrationWithRealWorker(t *testing.T) {
 	_ = json.Unmarshal(bRead, &readOut)
 	if !strings.Contains(readOut.Content, "line3") || strings.Contains(readOut.Content, "line1") {
 		t.Fatalf("unexpected sliced read_file output: %+v", readOut)
+	}
+
+	// 5. run_command with user:
+	// - non-SYSTEM worker does NOT advertise run_as_user capability (P1-6), so client gate rejects it cleanly
+	if !process.CanRunAsUser() {
+		starRes, starErr := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "run_command",
+			Arguments: map[string]any{
+				"node":    "mcp-it-worker",
+				"command": "echo should-fail-non-system",
+				"dir":     workDir,
+				"user":    protocol.ActiveUserSession,
+			},
+		})
+		if starErr == nil && (starRes == nil || !starRes.IsError) {
+			t.Fatalf("expected non-SYSTEM worker to reject user='*' via capability gate, got: %+v", starRes)
+		}
+	} else {
+		userRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "run_command",
+			Arguments: map[string]any{
+				"node":    "mcp-it-worker",
+				"command": "echo mcp-user-ok",
+				"dir":     workDir,
+				"user":    protocol.ActiveUserSession,
+			},
+		})
+		if err != nil || userRes.IsError {
+			t.Fatalf("run_command with user='*' failed on LocalSystem worker: %+v err=%v", userRes, err)
+		}
+		var userOut RunCommandOutput
+		bUser, _ := json.Marshal(userRes.StructuredContent)
+		_ = json.Unmarshal(bUser, &userOut)
+		if userOut.ExitCode != 0 || !strings.Contains(userOut.Output, "mcp-user-ok") || userOut.User == "" {
+			t.Fatalf("unexpected run_command(user) output: %+v", userOut)
+		}
+	}
+
+	// 6. run_command with whitespace-only user must fail explicitly
+	wsRes, wsErr := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "run_command",
+		Arguments: map[string]any{
+			"node":    "mcp-it-worker",
+			"command": "echo should-not-run",
+			"dir":     workDir,
+			"user":    "   ",
+		},
+	})
+	if wsErr == nil && (wsRes == nil || !wsRes.IsError) {
+		t.Fatalf("expected whitespace-only user to fail, got: %+v", wsRes)
 	}
 }

@@ -9,7 +9,7 @@ import (
 // 核心系统契约与协议常量 (SSOT 单一事实来源)
 const (
 	// Version 当前软件系统发布版本契约 (SSOT 单一事实来源)
-	Version = "1.11.0"
+	Version = "1.12.0"
 	// BuildDate 构建与发布日期契约 (SSOT 单一事实来源)
 	BuildDate = "2026-12-22"
 	// DefaultPort Worker 默认监听端口
@@ -34,6 +34,10 @@ const (
 	MCPConfigFileName = "mcp.json"
 	// MCPTokensFileName MCP 已签发 OAuth Token 哈希账本文件名
 	MCPTokensFileName = "mcp_tokens.json"
+	// ActiveUserSession RunJobRequest.User 取值：自动匹配当前唯一活跃登录用户会话（* 在 Windows 用户名中非法，零冲突）
+	ActiveUserSession = "*"
+	// CapabilityRunAsUser Worker 能力标识：支持 RunJobRequest.User 按已登录用户身份执行
+	CapabilityRunAsUser = "run_as_user"
 )
 
 // DefaultDataDir 返回默认用户数据目录（~/.cworker；无法获取主目录时回退到 ./.cworker）
@@ -75,10 +79,11 @@ type NodeMetrics struct {
 type NodeInfo struct {
 	Name       string      `json:"name"`
 	Address    string      `json:"address"` // 形如 192.168.1.102:19000
-	Status     NodeStatus  `json:"status"`
-	Version    string      `json:"version,omitempty"`    // cworker 程序版本，如 "1.6.1"
-	OSVersion  string      `json:"os_version,omitempty"` // 宿主操作系统版本，如 "Windows 10 22H2" 或 "Windows 11 23H2"
-	Metrics    NodeMetrics `json:"metrics"`
+	Status       NodeStatus  `json:"status"`
+	Version      string      `json:"version,omitempty"`      // cworker 程序版本，如 "1.6.1"
+	OSVersion    string      `json:"os_version,omitempty"`   // 宿主操作系统版本，如 "Windows 10 22H2" 或 "Windows 11 23H2"
+	Capabilities []string    `json:"capabilities,omitempty"` // Worker 声明的可选能力集（如 run_as_user），用于客户端防静默降级
+	Metrics      NodeMetrics `json:"metrics"`
 	ActiveJobs int         `json:"active_jobs"`
 	LastSeen   time.Time   `json:"last_seen"`
 }
@@ -96,6 +101,7 @@ type JobInfo struct {
 	Node      string     `json:"node"`
 	Command   string     `json:"command"`
 	Dir       string     `json:"dir"`
+	User      string     `json:"user,omitempty"` // 实际执行用户身份（空表示默认 Worker 服务账号）
 	Status    JobStatus  `json:"status"`
 	PID       int        `json:"pid"`
 	Metrics   JobMetrics `json:"metrics"`
@@ -111,6 +117,7 @@ type RunJobRequest struct {
 	Command           string `json:"command"`
 	Shell             string `json:"shell,omitempty"` // 执行外壳: 空或 "cmd" (默认), "pwsh", "powershell", "bash"
 	Dir               string `json:"dir"`
+	User              string `json:"user,omitempty"` // 执行身份: 空为默认 Worker 账号 (SYSTEM)，"*" 为当前唯一活跃登录用户，或指定已登录用户名
 	KillOnDisconnect  bool   `json:"kill_on_disconnect,omitempty"`
 	CleanOnDisconnect bool   `json:"clean_on_disconnect,omitempty"`
 }

@@ -68,6 +68,7 @@ type ManagedJob struct {
 	cleanOnDisconnect bool
 	watchdogConnected bool
 	cmd               *exec.Cmd
+	userProc          *userProcess
 	jobObj            *JobObject
 	logFile           *os.File
 	broadcaster       *logstream.Broadcaster
@@ -95,12 +96,28 @@ func (j *ManagedJob) IsLive() bool {
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.cmd != nil && j.jobObj != nil && j.info.Status == protocol.JobStatusRunning
+	return (j.cmd != nil || j.userProc != nil) && j.jobObj != nil && j.info.Status == protocol.JobStatusRunning
 }
 
 // StartJob 在 Worker 本地启动命令，关联 Job Object 并建立多路日志重定向
 func StartJob(req protocol.RunJobRequest, jobID string, nodeName string, logRoot string) (*ManagedJob, error) {
-	// 1. 规范化日志存储目录: ~/.cworker/jobs/<job_id>/output.log
+	// 1. 先解析执行身份（--user）与外壳路径，避免参数错误时残留空任务目录
+	userToken, resolvedUser, err := resolveUserLaunch(req.User)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if userToken != 0 {
+			_ = userToken.Close()
+		}
+	}()
+
+	spec, err := resolveShellSpec(req)
+	if err != nil {
+		return nil, fmt.Errorf("build shell command failed: %w", err)
+	}
+
+	// 2. 规范化日志存储目录: ~/.cworker/jobs/<job_id>/output.log
 	jobLogDir := filepath.Join(logRoot, "jobs", jobID)
 	if err := os.MkdirAll(jobLogDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create job log dir: %w", err)
@@ -114,7 +131,7 @@ func StartJob(req protocol.RunJobRequest, jobID string, nodeName string, logRoot
 	broadcaster := logstream.NewBroadcaster()
 	multiWriter := io.MultiWriter(logFile, broadcaster)
 
-	// 2. 创建专用 Win32 作业对象
+	// 3. 创建专用 Win32 作业对象
 	jobName := fmt.Sprintf("cworker-job-%s", jobID)
 	jobObj, err := CreateJobObject(jobName)
 	if err != nil {
@@ -123,32 +140,46 @@ func StartJob(req protocol.RunJobRequest, jobID string, nodeName string, logRoot
 		return nil, fmt.Errorf("failed to create job object: %w", err)
 	}
 
-	// 3. 构建并启动 Windows 子进程 (根据 Shell 契约多外壳调度，默认 cmd 加固原生环境支持)
-	cmd, err := buildShellCmd(req)
-	if err != nil {
-		jobObj.Close()
-		logFile.Close()
-		broadcaster.Close()
-		return nil, fmt.Errorf("build shell command failed: %w", err)
-	}
-	if req.Dir != "" {
-		cmd.Dir = req.Dir
-	}
-	cmd.Stdout = multiWriter
-	cmd.Stderr = multiWriter
+	var (
+		cmd      *exec.Cmd
+		userProc *userProcess
+		pid      int
+		dir      string
+	)
+	if userToken != 0 {
+		// 4a. 通过 CreateProcessAsUser 以目标已登录用户身份启动（含独立用户环境块与句柄白名单隔离）
+		userProc, dir, err = startProcessAsUser(userToken, spec, req.Dir, jobObj, multiWriter)
+		if err != nil {
+			jobObj.Close()
+			logFile.Close()
+			broadcaster.Close()
+			return nil, fmt.Errorf("failed to start command as user %q: %w", resolvedUser, err)
+		}
+		pid = userProc.pid
+	} else {
+		// 4b. 默认路径：继承当前 Worker 进程身份（SYSTEM 或前台调试用户）
+		cmd = buildCmdFromSpec(spec)
+		if req.Dir != "" {
+			cmd.Dir = req.Dir
+		}
+		cmd.Stdout = multiWriter
+		cmd.Stderr = multiWriter
 
-	if err := cmd.Start(); err != nil {
-		jobObj.Close()
-		logFile.Close()
-		broadcaster.Close()
-		return nil, fmt.Errorf("failed to start command: %w", err)
-	}
+		if err := cmd.Start(); err != nil {
+			jobObj.Close()
+			logFile.Close()
+			broadcaster.Close()
+			return nil, fmt.Errorf("failed to start command: %w", err)
+		}
 
-	// 4. 将主进程句柄加入 Job Object，由内核自动托管其后续所有子孙进程
-	hProcess, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
-	if err == nil {
-		_ = jobObj.AssignProcess(hProcess)
-		_ = windows.CloseHandle(hProcess)
+		// 将主进程句柄加入 Job Object，由内核自动托管其后续所有子孙进程
+		hProcess, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
+		if err == nil {
+			_ = jobObj.AssignProcess(hProcess)
+			_ = windows.CloseHandle(hProcess)
+		}
+		pid = cmd.Process.Pid
+		dir = cmd.Dir
 	}
 
 	job := &ManagedJob{
@@ -157,15 +188,17 @@ func StartJob(req protocol.RunJobRequest, jobID string, nodeName string, logRoot
 			Name:      req.Name,
 			Node:      nodeName,
 			Command:   req.Command,
-			Dir:       cmd.Dir,
+			Dir:       dir,
+			User:      resolvedUser,
 			Status:    protocol.JobStatusRunning,
-			PID:       cmd.Process.Pid,
+			PID:       pid,
 			StartTime: time.Now(),
 		},
 		jobDir:            jobLogDir,
 		killOnDisconnect:  req.KillOnDisconnect,
 		cleanOnDisconnect: req.CleanOnDisconnect,
 		cmd:               cmd,
+		userProc:          userProc,
 		jobObj:            jobObj,
 		logFile:           logFile,
 		broadcaster:       broadcaster,
@@ -184,14 +217,35 @@ func StartJob(req protocol.RunJobRequest, jobID string, nodeName string, logRoot
 
 func (j *ManagedJob) waitExit() {
 	defer close(j.done)
-	err := j.cmd.Wait()
+
+	var (
+		exitCode int
+		err      error
+	)
+	if j.userProc != nil {
+		exitCode, err = j.userProc.wait()
+	} else {
+		err = j.cmd.Wait()
+	}
 
 	j.mu.Lock()
 	now := time.Now()
 	j.info.EndTime = &now
 
 	if j.info.Status == protocol.JobStatusRunning {
-		if err != nil {
+		if j.userProc != nil {
+			if err != nil {
+				j.info.ExitCode = -1
+				j.info.Status = protocol.JobStatusFailed
+			} else {
+				j.info.ExitCode = exitCode
+				if exitCode != 0 {
+					j.info.Status = protocol.JobStatusFailed
+				} else {
+					j.info.Status = protocol.JobStatusCompleted
+				}
+			}
+		} else if err != nil {
 			var exitErr *exec.ExitError
 			if errors.As(err, &exitErr) {
 				j.info.ExitCode = exitErr.ExitCode()
@@ -241,7 +295,7 @@ func (j *ManagedJob) Kill() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
-	if j.cmd == nil || j.jobObj == nil {
+	if (j.cmd == nil && j.userProc == nil) || j.jobObj == nil {
 		return errors.New("cannot kill non-live or historical job")
 	}
 
@@ -336,56 +390,133 @@ func (j *ManagedJob) HasWatchdogConnected() bool {
 	return j.watchdogConnected
 }
 
-// buildShellCmd 根据请求中的 Shell 契约构建目标子进程并进行前置有效性核验
-// - cmd (默认/空): Windows 原生 CMD (2ms 秒启)，加装双引号安全闭合，设置 HideWindow 静默无窗
-// - pwsh: 现代 PowerShell 7+，若系统未安装给出明确引导 (建议切换 powershell)；注入 try-catch 控制台安全编码与退出码对齐
-// - powershell: Windows 内置 PowerShell 5.1，注入执行策略绕过、try-catch 控制台安全编码与退出码对齐
-// - bash: WSL / Git Bash / Linux 环境支持，若缺失给出明确引导
-func buildShellCmd(req protocol.RunJobRequest) (*exec.Cmd, error) {
+// shellSpec 封装统一的外壳可执行文件与命令行参数契约 (SSOT)
+type shellSpec struct {
+	shell   string
+	appPath string
+	args    []string // 不含 argv[0]
+	cmdLine string   // 完整 Windows 命令行（用于 cmd.exe 原样直传或 CreateProcessAsUser）
+	rawCmd  bool     // cmd.exe 专有：保留 req.Command 原样双引号包裹
+}
+
+func resolveShellSpec(req protocol.RunJobRequest) (shellSpec, error) {
 	shell := strings.ToLower(strings.TrimSpace(req.Shell))
 	if shell == "" {
 		shell = "cmd"
 	}
 
-	var cmd *exec.Cmd
 	switch shell {
 	case "cmd":
-		cmd = exec.Command("cmd.exe")
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			CmdLine:    fmt.Sprintf(`cmd.exe /c "%s"`, req.Command),
-			HideWindow: true,
+		var appPath string
+		if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" {
+			candidate := filepath.Join(sysRoot, "System32", "cmd.exe")
+			if _, statErr := os.Stat(candidate); statErr == nil {
+				appPath = candidate
+			}
 		}
-		return cmd, nil
+		if appPath == "" {
+			looked, lookErr := exec.LookPath("cmd.exe")
+			if lookErr != nil {
+				return shellSpec{}, fmt.Errorf("built-in shell 'cmd.exe' not found: %w", lookErr)
+			}
+			appPath = looked
+		}
+		if !filepath.IsAbs(appPath) {
+			return shellSpec{}, fmt.Errorf("resolved cmd.exe path %q is not absolute", appPath)
+		}
+		return shellSpec{
+			shell:   "cmd",
+			appPath: appPath,
+			cmdLine: fmt.Sprintf(`cmd.exe /c "%s"`, req.Command),
+			rawCmd:  true,
+		}, nil
 
 	case "pwsh":
-		if _, err := exec.LookPath("pwsh"); err != nil {
-			return nil, fmt.Errorf("specified shell 'pwsh' not found in system PATH (please install PowerShell 7+ or use '--shell powershell' for Windows built-in PowerShell)")
+		appPath, err := exec.LookPath("pwsh")
+		if err != nil {
+			return shellSpec{}, fmt.Errorf("specified shell 'pwsh' not found in system PATH (please install PowerShell 7+ or use '--shell powershell' for Windows built-in PowerShell)")
+		}
+		if !filepath.IsAbs(appPath) {
+			return shellSpec{}, fmt.Errorf("resolved pwsh path %q is not absolute", appPath)
 		}
 		// 使用 try-catch 保护 Console 编码与管道输出编码，防御无 Console (如 Windows 服务 Session 0) 环境下的 IOException
 		wrapped := fmt.Sprintf(`$ErrorActionPreference = 'Stop'; try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; %s; if ($LASTEXITCODE) { exit $LASTEXITCODE }`, req.Command)
-		cmd = exec.Command("pwsh", "-NoProfile", "-NonInteractive", "-Command", wrapped)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		return cmd, nil
+		args := []string{"-NoProfile", "-NonInteractive", "-Command", wrapped}
+		return shellSpec{
+			shell:   "pwsh",
+			appPath: appPath,
+			args:    args,
+			cmdLine: buildCommandLine(append([]string{appPath}, args...)),
+		}, nil
 
 	case "powershell":
-		if _, err := exec.LookPath("powershell"); err != nil {
-			return nil, fmt.Errorf("built-in shell 'powershell' not found in system PATH: %w", err)
+		var appPath string
+		if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" {
+			candidate := filepath.Join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+			if _, statErr := os.Stat(candidate); statErr == nil {
+				appPath = candidate
+			}
+		}
+		if appPath == "" {
+			looked, lookErr := exec.LookPath("powershell")
+			if lookErr != nil {
+				return shellSpec{}, fmt.Errorf("built-in shell 'powershell' not found in system PATH: %w", lookErr)
+			}
+			appPath = looked
+		}
+		if !filepath.IsAbs(appPath) {
+			return shellSpec{}, fmt.Errorf("resolved powershell path %q is not absolute", appPath)
 		}
 		// 使用 try-catch 保护 Console 编码与管道输出编码，防御无 Console (如 Windows 服务 Session 0) 环境下的 IOException
 		wrapped := fmt.Sprintf(`$ErrorActionPreference = 'Stop'; try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; %s; if ($LASTEXITCODE) { exit $LASTEXITCODE }`, req.Command)
-		cmd = exec.Command("powershell", "-ExecutionPolicy", "Bypass", "-NoProfile", "-NonInteractive", "-Command", wrapped)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		return cmd, nil
+		args := []string{"-ExecutionPolicy", "Bypass", "-NoProfile", "-NonInteractive", "-Command", wrapped}
+		return shellSpec{
+			shell:   "powershell",
+			appPath: appPath,
+			args:    args,
+			cmdLine: buildCommandLine(append([]string{appPath}, args...)),
+		}, nil
 
 	case "bash":
-		if _, err := exec.LookPath("bash"); err != nil {
-			return nil, fmt.Errorf("specified shell 'bash' not found in system PATH (please install Git for Windows or WSL, or use default 'cmd')")
+		appPath, err := exec.LookPath("bash")
+		if err != nil {
+			return shellSpec{}, fmt.Errorf("specified shell 'bash' not found in system PATH (please install Git for Windows or WSL, or use default 'cmd')")
 		}
-		cmd = exec.Command("bash", "-c", req.Command)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		return cmd, nil
+		if !filepath.IsAbs(appPath) {
+			return shellSpec{}, fmt.Errorf("resolved bash path %q is not absolute", appPath)
+		}
+		args := []string{"-c", req.Command}
+		return shellSpec{
+			shell:   "bash",
+			appPath: appPath,
+			args:    args,
+			cmdLine: buildCommandLine(append([]string{appPath}, args...)),
+		}, nil
 
 	default:
-		return nil, fmt.Errorf("unsupported shell '%s' (supported shells: cmd, pwsh, powershell, bash)", req.Shell)
+		return shellSpec{}, fmt.Errorf("unsupported shell '%s' (supported shells: cmd, pwsh, powershell, bash)", req.Shell)
 	}
+}
+
+func buildCmdFromSpec(spec shellSpec) *exec.Cmd {
+	if spec.rawCmd {
+		cmd := exec.Command(spec.appPath)
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			CmdLine:    spec.cmdLine,
+			HideWindow: true,
+		}
+		return cmd
+	}
+	cmd := exec.Command(spec.appPath, spec.args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd
+}
+
+// buildShellCmd 根据请求中的 Shell 契约构建目标子进程（复用 resolveShellSpec 单一事实来源）
+func buildShellCmd(req protocol.RunJobRequest) (*exec.Cmd, error) {
+	spec, err := resolveShellSpec(req)
+	if err != nil {
+		return nil, err
+	}
+	return buildCmdFromSpec(spec), nil
 }

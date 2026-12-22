@@ -19,6 +19,7 @@ var (
 	runDir      string
 	runToken    string
 	runShell    string
+	runUser     string
 	runWait     bool
 	runClean    bool
 )
@@ -32,6 +33,9 @@ var runCmd = &cobra.Command{
 		if runClean && !runWait {
 			return fmt.Errorf("flag '-c / --clean' requires '-w / --wait' (ephemeral clean is only permitted during synchronous execution)")
 		}
+		if err := validateRunUserFlag(cmd.Flags().Changed("user"), runUser); err != nil {
+			return err
+		}
 
 		rawCommand := formatCommandLine(args)
 		cli := newCmdClient()
@@ -42,6 +46,7 @@ var runCmd = &cobra.Command{
 			Command:           rawCommand,
 			Shell:             runShell,
 			Dir:               runDir,
+			User:              runUser,
 			KillOnDisconnect:  runWait,
 			CleanOnDisconnect: runClean,
 		}, runToken)
@@ -137,7 +142,16 @@ func init() {
 	runCmd.Flags().BoolVarP(&runWait, "wait", "w", false, "前台同步阻塞执行并实时流式输出日志，进程退出码严格对齐")
 	runCmd.Flags().BoolVarP(&runClean, "clean", "c", false, "任务执行完毕后自动物理清理临时任务及日志 (必须搭配 -w/-wait)")
 	runCmd.Flags().StringVarP(&runShell, "shell", "s", "cmd", "指定执行外壳: cmd (默认), pwsh, powershell, bash")
+	runCmd.Flags().StringVar(&runUser, "user", "", "以已登录用户身份执行 (无值自动匹配唯一活跃会话；指定用户必须用 --user=<username>)")
+	runCmd.Flags().Lookup("user").NoOptDefVal = protocol.ActiveUserSession
 	RootCmd.AddCommand(runCmd)
+}
+
+func validateRunUserFlag(changed bool, user string) error {
+	if changed && strings.TrimSpace(user) == "" {
+		return fmt.Errorf("flag '--user' cannot be empty (omit --user for SYSTEM, pass --user for active session, or use --user=<username>)")
+	}
+	return nil
 }
 
 // formatCommandLine 权威重构命令行参数

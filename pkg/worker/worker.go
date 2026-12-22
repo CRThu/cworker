@@ -343,11 +343,17 @@ func (w *Worker) collectNodeInfo() protocol.NodeInfo {
 	freeMB, totalMB, _ := process.GetSystemMemory()
 	cpuPercent := process.GetSystemCPUPercent()
 
+	var capabilities []string
+	if process.CanRunAsUser() {
+		capabilities = []string{protocol.CapabilityRunAsUser}
+	}
+
 	return protocol.NodeInfo{
-		Name:      w.cfg.Name,
-		Status:    protocol.NodeStatusOnline,
-		Version:   protocol.Version,
-		OSVersion: process.GetWindowsOSVersion(),
+		Name:         w.cfg.Name,
+		Status:       protocol.NodeStatusOnline,
+		Version:      protocol.Version,
+		OSVersion:    process.GetWindowsOSVersion(),
+		Capabilities: capabilities,
 		Metrics: protocol.NodeMetrics{
 			CPUPercent: cpuPercent,
 			CPUCores:   runtime.NumCPU(),

@@ -14,9 +14,9 @@
    * 目标 Worker 拥有真实宿主用户权限，**无容器/沙盒隔离，任何删除与写入破坏性不可逆**；
    * **二次确认红线**：严禁未经用户授权递归删除非自建目录或强杀未知任务。执行高危操作前必须向用户提示：目标节点、物理路径/任务句柄与风险，获得显式确认后方可执行。
 
-2. **环境隔离与显式 `--dir` 规范**：
+2. **环境隔离与显式 `--dir` / `--user` 规范**：
    * Worker 默认以 Windows 系统服务（`SYSTEM` 权限）常驻，**仅加载系统环境变量（System PATH），不继承用户 PATH 与 `%USERPROFILE%`**；
-   * 远程派发任务 **必须显式指定 `--dir "<working_dir>"`**（避免默认回退至 `System32` 导致找不到文件）；解释器优先使用绝对路径或在命令中显式激活环境。
+   * 远程派发任务 **必须显式指定 `--dir "<working_dir>"`**（避免默认回退至 `System32` 导致找不到文件）；若需访问用户 `PATH`、`%USERPROFILE%` 或用户凭据，加 `--user`（当前唯一活跃登录用户）或 `--user=<username>`（指定用户**必须用 `=`**，无会话/多会话/空值显式报错，绝不回退 `SYSTEM`）。
 
 3. **任务调度模式选择（即时探测 `-wc` vs 长程异步）**：
    * **即时探测（强制优先推荐 `-wc`）**：`cw run -n <node> -wc "<cmd>"`，前台同步阻塞流式直出，退出码严格对齐，执行完自动销毁远端临时任务与日志，零垃圾残留；
@@ -111,7 +111,7 @@ cw rm -r -y workstation:D:/workspace/temp/
 1. **前端统一使用 Bun（严禁 npm / yarn / pnpm）**：
    * 前端位于 `web/`，单一事实来源为 `web/bun.lock`；
    * 安装依赖：`bun install`；构建产物：`bun run build`；测试：`bun run test`；类型检查：`bun run check`。
-2. **后端统一工具链**：Go 1.21+，全量测试：`go test ./...`，全量打包：`.\build.bat`。
+2. **后端统一工具链**：Go 1.26+（与 `go.mod` 一致），全量测试：`go test ./...`，全量打包：`.\build.bat`。
 3. **测试环境物理隔离**：涉及 CLI、Client 或配置读写的 Go 单测，**首行必须注入隔离**：
    ```go
    t.Setenv("USERPROFILE", t.TempDir())
@@ -122,6 +122,7 @@ cw rm -r -y workstation:D:/workspace/temp/
 ## 四、内建远端 MCP 服务契约（`cw mcp`）
 
 * **同进程按需挂载**：默认关闭；仅当 `~/.cworker/mcp.json` 中 `enabled=true` 时，随 `cworker` 系统服务在独立端口（默认 `127.0.0.1:19002`）启动 Streamable HTTP MCP 端点（`/mcp`），未登记在 `nodes.json` 的节点/URL 一律拒绝（SSRF 防护）。
-* **鉴权模型**：OAuth 2.1 授权码 + 强制 PKCE S256 + 高熵 `client_secret`（`~/.cworker/mcp.json` 与 `~/.cworker/mcp_tokens.json` 仅存 SHA-256 哈希；客户端增删免重启即时生效，`enable`/`disable` 改端口或开关需 `cw service restart` 或 `--restart`）。
-* **常用指令**：`cw mcp enable --public-url https://mcp.example.com [--bind 127.0.0.1:19002] [--restart]`、`cw mcp disable [--restart]`、`cw mcp status`、`cw mcp serve`、`cw mcp client add|list|remove`（无 `ls`/`rm` 别名）。
-* **工具运行语义**：`run_command` 默认 `wait=true`、超时 `120s`（上限 `300s`），超时/取消/断流**不强杀任务**，保留后台 `job_id` 与日志；单次输出上限 `64KB`，截断时保留远端 `output.log` 供 `get_job_logs` 分页拉取。
+* **鉴权模型**：OAuth 2.1 授权码 + 强制 PKCE S256 + 高熵 `client_secret`（`~/.cworker/mcp.json` 与 `~/.cworker/mcp_tokens.json` 仅存 SHA-256 哈希；支持可选 `trusted_proxies` 反代 IP/CIDR 白名单；客户端增删免重启即时生效，`enable`/`disable` 改端口或开关需 `cw service restart` 或 `--restart`）。
+* **防火墙联动**：`cw service install` 放行 `TCP <workerPort>,<mcpPort>`（默认 `19000,19002`，不放行 `19001` Web UI）；`cw mcp enable` 绑非回环地址时自动同步 `--bind` 端口（无管理员权限时打印 `netsh` 命令，不阻断 `enable`）。
+* **常用指令**：`cw mcp enable --public-url https://mcp.example.com [--bind 127.0.0.1:19002] [--restart]`、`cw mcp disable [--restart]`、`cw mcp status`、`cw mcp serve`、`cw mcp client add <label> --redirect-uri <url>`（或显式 `--allow-any-redirect-uri`）|`list`|`remove`（无 `ls`/`rm` 别名）。
+* **工具运行语义**：`run_command` 默认 `wait=true`、超时 `120s`（上限 `300s`），超时/取消/断流**不强杀任务**，保留后台 `job_id` 与日志；已结束且未截断任务会自动清理，超 `64KB` 截断或超时任务保留 `output.log` 供 `get_job_logs` 拉取；可选 `user` 参数支持 `"*"`（仅 `LocalSystem` 服务支持解析当前唯一活跃登录用户）或指定已登录用户名（留空默认 `SYSTEM`）。

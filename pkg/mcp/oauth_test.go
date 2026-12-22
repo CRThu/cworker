@@ -44,7 +44,7 @@ func newTestOAuthFixture(t *testing.T) (*OAuthServer, *ConfigStore, *TokenStore,
 	if _, err := cfgStore.Enable(ts.URL, "127.0.0.1:0"); err != nil {
 		t.Fatalf("enable failed: %v", err)
 	}
-	gen, err := cfgStore.AddClient("gemini")
+	gen, err := cfgStore.AddClient("gemini", AddClientOptions{AllowAnyRedirect: true})
 	if err != nil {
 		t.Fatalf("add client failed: %v", err)
 	}
@@ -302,7 +302,7 @@ func TestOAuth_FullFlowRefreshRevokeAndHotRemoval(t *testing.T) {
 	}
 
 	// 7. 跨客户端吊销必须无效
-	genOther, err := cfgStore.AddClient("other")
+	genOther, err := cfgStore.AddClient("other", AddClientOptions{AllowAnyRedirect: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +440,7 @@ func TestOAuth_SecurityRejections(t *testing.T) {
 	}
 
 	// 4. 错误 secret / 跨 client 窃取 code / 同时提供 Basic 和 Form 凭证
-	gen2, err := cfgStore.AddClient("other-app")
+	gen2, err := cfgStore.AddClient("other-app", AddClientOptions{AllowAnyRedirect: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -500,7 +500,7 @@ func TestOAuth_SecurityRejections(t *testing.T) {
 	}
 
 	// 6. redirect_uris 白名单精确匹配（防 Open Redirect）
-	genPinned, err := cfgStore.AddClient("pinned-app", "https://gemini.google.com/exact-cb")
+	genPinned, err := cfgStore.AddClient("pinned-app", AddClientOptions{RedirectURIs: []string{"https://gemini.google.com/exact-cb"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -575,4 +575,148 @@ func TestOAuth_SecurityRejections(t *testing.T) {
 	}
 	// 其他客户端不受单个 client_id 洪泛影响
 	_ = authorizeAndGetCode(t, ts.URL, gen2.ClientID, redirectURI, challenge, "not-blocked")
+}
+
+func TestOAuth_AuditRegressions(t *testing.T) {
+	oauth, cfgStore, tokStore, gen, ts, now := newTestOAuthFixture(t)
+
+	// P1-1: 0 字节 mcp.json 绝不能触发级联清空活跃 token
+	acc, _, _, err := tokStore.IssuePair(gen.ClientID, "mcp", "", *now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origCfg, err := os.ReadFile(cfgStore.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgStore.Path(), []byte(""), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := oauth.verifyBearerToken(context.Background(), acc, httptest.NewRequest(http.MethodPost, "/mcp", nil)); err == nil {
+		t.Fatal("expected error when mcp.json is 0 bytes")
+	}
+	if err := os.WriteFile(cfgStore.Path(), origCfg, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := tokStore.LookupAccessToken(acc, *now); err != nil || !ok {
+		t.Fatalf("token must survive transient 0-byte mcp.json, ok=%v err=%v", ok, err)
+	}
+
+	// P1-2: trusted_proxies 生效才读取 X-Forwarded-For；未配置时忽略伪造头
+	reqUnconfigured := httptest.NewRequest(http.MethodGet, authorizePath, nil)
+	reqUnconfigured.RemoteAddr = "172.19.0.2:12345"
+	reqUnconfigured.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if got := oauth.resolveClientIP(reqUnconfigured); got != "172.19.0.2" {
+		t.Fatalf("must ignore XFF without trusted_proxies, got %q", got)
+	}
+	if _, err := cfgStore.file.Update(func(c *Config) (bool, error) {
+		c.TrustedProxies = []string{"172.19.0.0/16"}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := oauth.resolveClientIP(reqUnconfigured); got != "1.2.3.4" {
+		t.Fatalf("expected XFF IP when proxy is trusted, got %q", got)
+	}
+	// 非信任来源仍忽略伪造头
+	reqSpoof := httptest.NewRequest(http.MethodGet, authorizePath, nil)
+	reqSpoof.RemoteAddr = "8.8.8.8:12345"
+	reqSpoof.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if got := oauth.resolveClientIP(reqSpoof); got != "8.8.8.8" {
+		t.Fatalf("must ignore XFF from untrusted source, got %q", got)
+	}
+
+	// P1-3: 未登记 redirect_uris 且未设置 allow_any_redirect 的旧记录必须被 authorize 拒绝
+	legacyID := "cw_legacy_no_redirect"
+	legacySecret := "legacy-secret-1234567890"
+	if _, err := cfgStore.file.Update(func(c *Config) (bool, error) {
+		c.Clients[legacyID] = ClientRecord{
+			Label:      "legacy",
+			SecretHash: HashSecret(legacySecret),
+			CreatedAt:  time.Now().UTC(),
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, challenge := pkcePair("0123456789abcdefghijklmnopqrstuvwxyz_ABCDEFGH")
+	uLegacy := ts.URL + authorizePath + "?" + url.Values{
+		"response_type":         {"code"},
+		"client_id":             {legacyID},
+		"redirect_uri":          {"https://evil.example.com/cb"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}.Encode()
+	lResp, err := http.Get(uLegacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lResp.Body.Close()
+	if lResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for client with no redirect_uri and allow_any_redirect=false, got %d", lResp.StatusCode)
+	}
+
+	// P1-4: /oauth/revoke 在持久化损坏失败时必须返回 500 而非 200
+	origTokens, err := os.ReadFile(tokStore.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokStore.Path(), []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	revFail, err := http.PostForm(ts.URL+revokePath, url.Values{
+		"token":         {acc},
+		"client_id":     {gen.ClientID},
+		"client_secret": {gen.ClientSecret},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revFail.Body.Close()
+	if revFail.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when revoke persistence fails, got %d", revFail.StatusCode)
+	}
+	if err := os.WriteFile(tokStore.Path(), origTokens, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// P2: Refresh Token 重放检测吊销整族活跃令牌
+	_, ref1, _, err := tokStore.IssuePair(gen.ClientID, "mcp", "", *now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc2, ref2, _, _, ok, err := tokStore.RotatePair(gen.ClientID, ref1, *now)
+	if err != nil || !ok {
+		t.Fatalf("first rotation failed: ok=%v err=%v", ok, err)
+	}
+	// 重放旧 ref1 必须失败并连带吊销 acc2/ref2
+	if _, _, _, _, ok, err := tokStore.RotatePair(gen.ClientID, ref1, *now); err != nil || ok {
+		t.Fatalf("expected replayed refresh token to fail, ok=%v err=%v", ok, err)
+	}
+	if _, active, err := tokStore.LookupAccessToken(acc2, *now); err != nil || active {
+		t.Fatalf("expected active descendant access token revoked after replay, active=%v err=%v", active, err)
+	}
+	if _, _, _, _, ok, err := tokStore.RotatePair(gen.ClientID, ref2, *now); err != nil || ok {
+		t.Fatalf("expected active descendant refresh token revoked after replay, ok=%v err=%v", ok, err)
+	}
+
+	// P2: 单客户端 token 对数上限
+	for i := 0; i < maxTokenPairsPerClient+5; i++ {
+		if _, _, _, err := tokStore.IssuePair(gen.ClientID, "mcp", "", now.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allToks, err := tokStore.file.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refCount := 0
+	for _, tok := range allToks {
+		if tok.ClientID == gen.ClientID && tok.Kind == tokenKindRefresh {
+			refCount++
+		}
+	}
+	if refCount > maxTokenPairsPerClient {
+		t.Fatalf("expected refresh pairs capped at %d, got %d", maxTokenPairsPerClient, refCount)
+	}
 }

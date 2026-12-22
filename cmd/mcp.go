@@ -5,6 +5,8 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 
@@ -15,14 +17,14 @@ import (
 )
 
 var (
-	mcpDataDir       string
-	mcpPublicURL     string
-	mcpBindAddr      string
-	mcpServeBindAddr string
-	mcpRestart       bool
+	mcpDataDir              string
+	mcpPublicURL            string
+	mcpBindAddr             string
+	mcpServeBindAddr        string
+	mcpRestart              bool
+	mcpClientRedirectURIs   []string
+	mcpAllowAnyRedirectURI  bool
 )
-
-var mcpClientRedirectURIs []string
 
 func resolveMCPDataDir() string {
 	if mcpDataDir != "" {
@@ -40,7 +42,20 @@ func isCworkerServiceRunning() bool {
 	return err == nil && st == service.StatusRunning
 }
 
+func isDefaultMCPDataDir() bool {
+	if mcpDataDir == "" {
+		return true
+	}
+	return strings.EqualFold(filepath.Clean(mcpDataDir), filepath.Clean(protocol.DefaultDataDir()))
+}
+
 func restartServiceIfRunning(autoRestart bool, out io.Writer) {
+	if !isDefaultMCPDataDir() {
+		if autoRestart {
+			fmt.Fprintln(out, "[INFO] Skipping automatic 'cworker' service restart because a custom --data-dir was specified.")
+		}
+		return
+	}
 	s, _, err := newCworkerService()
 	if err != nil {
 		return
@@ -80,8 +95,18 @@ var mcpEnableCmd = &cobra.Command{
 		fmt.Fprintf(out, "  Bind:       %s\n", cfg.Bind)
 		fmt.Fprintf(out, "  Public URL: %s\n", cfg.PublicURL)
 		fmt.Fprintf(out, "  Endpoint:   %s/mcp\n", cfg.PublicURL)
+		if mcpPort, isLoop, err := parseBindPort(cfg.Bind); err == nil && !isLoop && isDefaultMCPDataDir() {
+			_, targetExe := getDeployedExePath()
+			ports := resolveFirewallPorts(protocol.DefaultPort, mcpPort)
+			if fwErr := configureFirewallRule(targetExe, protocol.DefaultPort, mcpPort); fwErr != nil {
+				fmt.Fprintf(out, "[INFO] Non-loopback MCP bind (%s); ensure Windows Firewall allows TCP %s (run as Administrator: netsh advfirewall firewall delete rule name=cworker & netsh advfirewall firewall add rule name=cworker dir=in action=allow protocol=TCP localport=%s program=\"%s\" enable=yes)\n", cfg.Bind, ports, ports, targetExe)
+			} else {
+				fmt.Fprintf(out, "[OK] Windows Firewall rule 'cworker' updated (TCP %s).\n", ports)
+			}
+			fmt.Fprintf(out, "[INFO] MCP listens over plaintext HTTP on %s; keep it behind an HTTPS reverse proxy and avoid forwarding port %d directly to the public internet.\n", cfg.Bind, mcpPort)
+		}
 		if len(cfg.Clients) == 0 {
-			fmt.Fprintln(out, "[INFO] No OAuth clients yet. Create one with: cw mcp client add gemini")
+			fmt.Fprintln(out, "[INFO] No OAuth clients yet. Create one with: cw mcp client add gemini --redirect-uri https://<callback-url>")
 		}
 		restartServiceIfRunning(mcpRestart, out)
 		return nil
@@ -125,6 +150,15 @@ var mcpStatusCmd = &cobra.Command{
 			fmt.Fprintf(out, "Endpoint:   %s/mcp\n", cfg.PublicURL)
 		}
 		fmt.Fprintf(out, "Clients:    %d\n", len(cfg.Clients))
+		for _, rec := range cfg.Clients {
+			if len(rec.RedirectURIs) == 0 {
+				if rec.AllowAnyRedirect {
+					fmt.Fprintf(out, "[WARN] Client '%s' has no pinned redirect_uri (any-redirect-uri enabled).\n", rec.Label)
+				} else {
+					fmt.Fprintf(out, "[WARN] Client '%s' has no registered redirect_uri and allow_any_redirect=false (authorization will be rejected).\n", rec.Label)
+				}
+			}
+		}
 		return nil
 	},
 }
@@ -178,7 +212,10 @@ var mcpClientAddCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		store := mcpserver.NewConfigStore(resolveMCPDataDir())
-		gen, err := store.AddClient(args[0], mcpClientRedirectURIs...)
+		gen, err := store.AddClient(args[0], mcpserver.AddClientOptions{
+			RedirectURIs:     mcpClientRedirectURIs,
+			AllowAnyRedirect: mcpAllowAnyRedirectURI,
+		})
 		if err != nil {
 			return err
 		}
@@ -187,6 +224,9 @@ var mcpClientAddCmd = &cobra.Command{
 		fmt.Fprintf(out, "  Client ID:     %s\n", gen.ClientID)
 		fmt.Fprintf(out, "  Client Secret: %s\n", gen.ClientSecret)
 		fmt.Fprintln(out, "  (Store the secret now — only its SHA-256 hash is saved on disk.)")
+		if len(mcpClientRedirectURIs) == 0 && mcpAllowAnyRedirectURI {
+			fmt.Fprintln(out, "[WARN] --allow-any-redirect-uri enabled: any https:// or loopback http:// callback is accepted. Replace with an exact --redirect-uri once known.")
+		}
 		return nil
 	},
 }
@@ -206,9 +246,17 @@ var mcpClientListCmd = &cobra.Command{
 			return nil
 		}
 		tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "LABEL\tCLIENT ID\tCREATED AT")
+		fmt.Fprintln(tw, "LABEL\tCLIENT ID\tREDIRECT URIS\tCREATED AT")
 		for _, v := range views {
-			fmt.Fprintf(tw, "%s\t%s\t%s\n", v.Label, v.ClientID, v.CreatedAt.Local().Format("2006-01-02 15:04:05"))
+			redirects := strings.Join(v.RedirectURIs, ",")
+			if redirects == "" {
+				if v.AllowAnyRedirect {
+					redirects = "[WARN] any-redirect-uri"
+				} else {
+					redirects = "(none)"
+				}
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", v.Label, v.ClientID, redirects, v.CreatedAt.Local().Format("2006-01-02 15:04:05"))
 		}
 		return tw.Flush()
 	},
@@ -246,7 +294,8 @@ func init() {
 
 	mcpServeCmd.Flags().StringVar(&mcpServeBindAddr, "bind", "", "覆盖配置文件中的监听地址 (host:port)")
 
-	mcpClientAddCmd.Flags().StringArrayVar(&mcpClientRedirectURIs, "redirect-uri", nil, "可选：绑定精确匹配的 OAuth redirect_uri 白名单（可多次指定，防 Open Redirect）")
+	mcpClientAddCmd.Flags().StringArrayVar(&mcpClientRedirectURIs, "redirect-uri", nil, "精确匹配的 OAuth redirect_uri 白名单（可多次指定，默认必填以防 Open Redirect）")
+	mcpClientAddCmd.Flags().BoolVar(&mcpAllowAnyRedirectURI, "allow-any-redirect-uri", false, "显式放行任意 https:// 或回环 http:// 回调（仅用于首次调试获取真实 redirect_uri）")
 
 	mcpClientCmd.AddCommand(mcpClientAddCmd)
 	mcpClientCmd.AddCommand(mcpClientListCmd)

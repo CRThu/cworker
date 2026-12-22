@@ -333,6 +333,7 @@ type RunCommandInput struct {
 	Command        string `json:"command" jsonschema:"Shell command to execute on the target node"`
 	Shell          string `json:"shell,omitempty" jsonschema:"Shell to use: cmd (default), pwsh, powershell, or bash"`
 	Dir            string `json:"dir,omitempty" jsonschema:"Working directory on the target node (strongly recommended)"`
+	User           string `json:"user,omitempty" jsonschema:"Optional Windows user to execute as: '*' for the active logged-in user, or a specific logged-in username when multiple sessions exist. Omit to run as the worker service account (SYSTEM)."`
 	Name           string `json:"name,omitempty" jsonschema:"Optional human-readable job name"`
 	Wait           *bool  `json:"wait,omitempty" jsonschema:"Wait synchronously for completion (default true). Set false for long-running jobs to return job_id immediately."`
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Sync wait timeout in seconds (default 120, max 300). On timeout the job keeps running in background and returns job_id."`
@@ -341,6 +342,7 @@ type RunCommandInput struct {
 type RunCommandOutput struct {
 	JobID     string             `json:"job_id"`
 	Node      string             `json:"node"`
+	User      string             `json:"user,omitempty"`
 	Status    protocol.JobStatus `json:"status"`
 	ExitCode  int                `json:"exit_code"`
 	PID       int                `json:"pid"`
@@ -417,7 +419,7 @@ func (s *Server) registerTools(srv *mcp.Server) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "run_command",
-		Description: "Execute a command on a known cworker node. Defaults to wait=true (120s timeout). On timeout it does NOT kill the job — it returns status=RUNNING with job_id so you can poll with get_job_logs or stop with kill_job. Output > 64KB is truncated and full logs remain on disk for get_job_logs.",
+		Description: "Execute a command on a known cworker node. Defaults to wait=true (120s timeout). On timeout it does NOT kill the job — it returns status=RUNNING with job_id so you can poll with get_job_logs or stop with kill_job. Completed/failed non-truncated jobs are auto-cleaned immediately; truncated outputs (>64KB) keep full logs on disk for get_job_logs.",
 	}, s.handleRunCommand)
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -488,12 +490,16 @@ func (s *Server) handleRunCommand(ctx context.Context, req *mcp.CallToolRequest,
 		timeoutSec = MaxRunTimeoutSeconds
 	}
 
+	if in.User != "" && strings.TrimSpace(in.User) == "" {
+		return nil, RunCommandOutput{}, errors.New("user cannot be empty or whitespace-only (omit user for SYSTEM, use '*' for active session, or specify a username)")
+	}
 	jobReq := protocol.RunJobRequest{
 		Name:    in.Name,
 		Node:    node,
 		Command: in.Command,
 		Shell:   strings.TrimSpace(in.Shell),
 		Dir:     in.Dir,
+		User:    strings.TrimSpace(in.User),
 	}
 
 	job, err := s.backend.RunJobWithContext(ctx, jobReq, "")
@@ -512,6 +518,7 @@ func (s *Server) handleRunCommand(ctx context.Context, req *mcp.CallToolRequest,
 		return nil, RunCommandOutput{
 			JobID:    job.ID,
 			Node:     displayNode,
+			User:     job.User,
 			Status:   job.Status,
 			ExitCode: job.ExitCode,
 			PID:      job.PID,
@@ -531,6 +538,7 @@ func (s *Server) handleRunCommand(ctx context.Context, req *mcp.CallToolRequest,
 		return nil, RunCommandOutput{
 			JobID:     job.ID,
 			Node:      displayNode,
+			User:      job.User,
 			Status:    protocol.JobStatusRunning,
 			ExitCode:  0,
 			PID:       job.PID,
@@ -570,6 +578,7 @@ func (s *Server) handleRunCommand(ctx context.Context, req *mcp.CallToolRequest,
 	return nil, RunCommandOutput{
 		JobID:     finalInfo.ID,
 		Node:      displayNode,
+		User:      finalInfo.User,
 		Status:    finalInfo.Status,
 		ExitCode:  finalInfo.ExitCode,
 		PID:       finalInfo.PID,

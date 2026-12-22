@@ -18,9 +18,10 @@ description: >-
   - Workers execute with native host user privileges directly on the physical OS. **There is NO Docker container, VM, or sandbox isolation**.
   - All operations (`cw rm`, `cw cp`, `cw run`, `cw kill`) directly affect the target machine's physical filesystem and processes with irreversible consequences.
   - **Human Confirmation Gate**: Agents MUST NOT execute destructive operations (such as recursively deleting non-temporary/non-self-created directories via `cw rm -r -y`, overwriting key project directories via `cw cp -r`, or terminating unknown jobs via `cw kill`) without first explicitly notifying the user of the target node, physical path, and irreversible risks, and obtaining explicit confirmation.
-- **System Service Context & Mandatory `--dir`**:
-  - Workers run as Windows Services (`SYSTEM` context): only System PATH is available (User PATH and user `%USERPROFILE%` are not inherited).
-  - **Always specify `--dir "<path>"`** in `cw run` to avoid defaulting to `System32`. Use absolute paths for interpreters (or explicitly activate venvs) and target files.
+- **System Service Context, `--dir`, and `--user`**:
+  - Workers run as Windows Services (`SYSTEM` context) by default: only System PATH is available (User PATH and user `%USERPROFILE%` are not inherited).
+  - **Always specify `--dir "<path>"`** in `cw run` to avoid defaulting to `System32`.
+  - Pass `--user` to execute as the single active logged-in user (gets User PATH, `%USERPROFILE%`, and filtered non-elevated UAC token), or `--user=<username>` (must use `=`) when multiple sessions exist. Fails explicitly on 0/multiple/empty values and never falls back to `SYSTEM`.
 - **`cw rm` MUST include `-r -y`**: Non-interactive recursive deletion requires both flags. Omitting `-y` causes the CLI to block on interactive `[y/N]` confirmation, deadlocking the agent.
   ```bash
   cw rm -r -y [<node>:]<path>
@@ -58,7 +59,7 @@ description: >-
 | **Local Identity** | `cw show [--refresh]` | Displays machine name, IP addresses, service state, token |
 | **Add Node** | `cw node add <name> [target] [--token <t>]` | Registers remote node to cluster (auto-infers `:19000`) |
 | **Remove Node** | `cw node rm <name>` | Unregisters node from cluster |
-| **Dispatch / Exec** | `cw run [-w] [-c] [-s <shell>] [-n <node>] [--] <cmd>` | Default: async job. Use `-wc` for foreground sync execution, live streaming, exit code alignment & auto-cleanup; use `--` for clean arg pass-through; `-s` sets shell (`cmd`/`pwsh`/`powershell`/`bash`) |
+| **Dispatch / Exec** | `cw run [-w] [-c] [-s <shell>] [--user[=<name>]] [-n <node>] [--] <cmd>` | Default: async as `SYSTEM`. Use `-wc` for sync exec + exit code + auto-cleanup; `--user` runs as active logged-in user (`--user=<name>` for explicit); `--` passes args cleanly; `-s` sets shell (`cmd`/`pwsh`/`powershell`/`bash`) |
 | **List Jobs** | `cw ps [-n <node>] [--all] [--limit <n>]` | Lists jobs across cluster or node (`RUNNING` pinned to top, default 20 recent, `--all` shows all) |
 | **Clean Jobs** | `cw clean [<node>:]<job_id> [-y]` / `cw clean <--days <n> \| --all> -y` | Cleans specific job or batches of finished jobs; deletes disk logs; protects RUNNING tasks |
 | **Read Logs** | `cw logs [<node>:]<job_id> [-n <lines>] [--head <n>] [-L <range>] [--all]` | Reads logs (1MB auto-guard; supports tail, head, range & --all); supports direct node targeting |
@@ -71,7 +72,8 @@ description: >-
 | **Make Dir** | `cw md [<node>:]<path>` | Recursive directory creation (`mkdir -p`) on remote or local |
 | **Remove** | `cw rm -r -y [<node>:]<path>` | Non-interactive recursive deletion on remote or local |
 | **Web Console** | `cw ui [--port <p>] [--no-open]` | Local Web console (127.0.0.1; foreground blocking server; embedded Svelte SPA) |
-| **Service Control**| `cw service <start\|stop\|status>` | Manages background service (requires Admin) |
+| **Service Control**| `cw service <install\|uninstall\|start\|stop\|restart\|status>` | Manages background service (requires Admin; `install` opens TCP `<workerPort>,<mcpPort>`) |
+| **Remote MCP** | `cw mcp <enable\|disable\|status\|serve\|client>` | Built-in Streamable HTTP MCP (`/mcp`, default `127.0.0.1:19002`) with OAuth 2.1 + PKCE S256; `client add` requires `--redirect-uri` (or explicit `--allow-any-redirect-uri`) |
 | **Update** | `cw update [-y] [--check] [--force] [--proxy <url>] [--no-proxy] [--mirror <url>]` | Self-update from GitHub (`crthu/cworker`); auto detects registry proxy; atomic rename-replace |
 | **Version** | `cw -v` / `cw version` | Outputs version, build date, Go runtime |
 
@@ -146,4 +148,4 @@ cw clean --all -n desktop-4090 -y
 
 - **Remote Path**: `<node>:<path>` (e.g. `DESKTOP-PC:D:/projects/foo` or `DESKTOP-PC:/d/projects/foo`).
 - **Path Syntax**: Automatically normalizes `D:/dir`, `D:\dir`, and `/d/dir`.
-- **Command Escaping**: Wrap command strings with double quotes; escape nested quotes with `\"`.
+- **Command Escaping**: Prefer `--` pass-through (`cw run [flags] -- <cmd> [args...]`) to avoid quoting conflicts; avoid `\"` escaping in PowerShell.

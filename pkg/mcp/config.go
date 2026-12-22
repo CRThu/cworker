@@ -33,26 +33,29 @@ var (
 
 // ClientRecord 单个 OAuth 客户端账本条目（仅持久化密钥哈希，绝不落盘明文）
 type ClientRecord struct {
-	Label        string    `json:"label"`
-	SecretHash   string    `json:"secret_hash"`
-	RedirectURIs []string  `json:"redirect_uris,omitempty"` // 可选精确匹配白名单（防 Open Redirect）
-	CreatedAt    time.Time `json:"created_at"`
+	Label            string    `json:"label"`
+	SecretHash       string    `json:"secret_hash"`
+	RedirectURIs     []string  `json:"redirect_uris,omitempty"`      // 精确匹配白名单（防 Open Redirect）
+	AllowAnyRedirect bool      `json:"allow_any_redirect,omitempty"` // 显式放开任意 https:// 或回环 http:// 回调（仅首次调试使用）
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 // Config ~/.cworker/mcp.json 权威结构
 type Config struct {
-	Enabled   bool                    `json:"enabled"`
-	Bind      string                  `json:"bind"`
-	PublicURL string                  `json:"public_url"`
-	Clients   map[string]ClientRecord `json:"clients"`
+	Enabled        bool                    `json:"enabled"`
+	Bind           string                  `json:"bind"`
+	PublicURL      string                  `json:"public_url"`
+	TrustedProxies []string                `json:"trusted_proxies,omitempty"` // 允许读取 X-Forwarded-For / X-Real-IP 的反代 IP/CIDR 白名单
+	Clients        map[string]ClientRecord `json:"clients"`
 }
 
 // ClientView 对外展示的客户端脱敏视图（绝不包含 SecretHash）
 type ClientView struct {
-	ClientID     string    `json:"client_id"`
-	Label        string    `json:"label"`
-	RedirectURIs []string  `json:"redirect_uris,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
+	ClientID         string    `json:"client_id"`
+	Label            string    `json:"label"`
+	RedirectURIs     []string  `json:"redirect_uris,omitempty"`
+	AllowAnyRedirect bool      `json:"allow_any_redirect,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 // GeneratedClient 新增客户端时一次性返回的明文凭证
@@ -211,14 +214,21 @@ func (s *ConfigStore) Disable() (Config, error) {
 	})
 }
 
-// AddClient 创建新的 OAuth 客户端（可选传入精确匹配的 redirect_uri 白名单），返回仅此一次的明文凭证
-func (s *ConfigStore) AddClient(label string, redirectURIs ...string) (*GeneratedClient, error) {
+// AddClientOptions 新增 OAuth 客户端选项
+type AddClientOptions struct {
+	RedirectURIs     []string
+	AllowAnyRedirect bool
+}
+
+// AddClient 创建新的 OAuth 客户端；默认强制要求至少一个精确匹配的 redirect_uri，除非显式设置 AllowAnyRedirect。
+func (s *ConfigStore) AddClient(label string, opts AddClientOptions) (*GeneratedClient, error) {
 	label = strings.TrimSpace(label)
 	if label == "" {
 		return nil, fmt.Errorf("%w: client label cannot be empty", ErrInvalidConfig)
 	}
-	normRedirects := make([]string, 0, len(redirectURIs))
-	for _, ruri := range redirectURIs {
+	normRedirects := make([]string, 0, len(opts.RedirectURIs))
+	seen := make(map[string]struct{}, len(opts.RedirectURIs))
+	for _, ruri := range opts.RedirectURIs {
 		trimmed := strings.TrimSpace(ruri)
 		if trimmed == "" {
 			continue
@@ -226,7 +236,13 @@ func (s *ConfigStore) AddClient(label string, redirectURIs ...string) (*Generate
 		if _, err := parseAllowedURL(trimmed, "redirect_uri", false); err != nil {
 			return nil, err
 		}
-		normRedirects = append(normRedirects, trimmed)
+		if _, dup := seen[trimmed]; !dup {
+			seen[trimmed] = struct{}{}
+			normRedirects = append(normRedirects, trimmed)
+		}
+	}
+	if len(normRedirects) == 0 && !opts.AllowAnyRedirect {
+		return nil, fmt.Errorf("%w: at least one --redirect-uri is required (or pass --allow-any-redirect-uri explicitly)", ErrInvalidConfig)
 	}
 	var gen *GeneratedClient
 	err := s.file.mutate(func(cfg *Config) (bool, error) {
@@ -246,10 +262,11 @@ func (s *ConfigStore) AddClient(label string, redirectURIs ...string) (*Generate
 		clientID := "cw_" + idHex
 		now := time.Now().UTC()
 		cfg.Clients[clientID] = ClientRecord{
-			Label:        label,
-			SecretHash:   HashSecret(secretHex),
-			RedirectURIs: normRedirects,
-			CreatedAt:    now,
+			Label:            label,
+			SecretHash:       HashSecret(secretHex),
+			RedirectURIs:     normRedirects,
+			AllowAnyRedirect: opts.AllowAnyRedirect && len(normRedirects) == 0,
+			CreatedAt:        now,
 		}
 		gen = &GeneratedClient{
 			ClientID:     clientID,
@@ -303,10 +320,11 @@ func (s *ConfigStore) ListClients() ([]ClientView, error) {
 	views := make([]ClientView, 0, len(cfg.Clients))
 	for id, rec := range cfg.Clients {
 		views = append(views, ClientView{
-			ClientID:     id,
-			Label:        rec.Label,
-			RedirectURIs: append([]string(nil), rec.RedirectURIs...),
-			CreatedAt:    rec.CreatedAt,
+			ClientID:         id,
+			Label:            rec.Label,
+			RedirectURIs:     append([]string(nil), rec.RedirectURIs...),
+			AllowAnyRedirect: rec.AllowAnyRedirect,
+			CreatedAt:        rec.CreatedAt,
 		})
 	}
 	sort.Slice(views, func(i, j int) bool {
@@ -345,10 +363,11 @@ func (s *ConfigStore) VerifyClientSecret(clientID, secret string) (bool, error) 
 
 func cloneConfig(src Config) Config {
 	dst := Config{
-		Enabled:   src.Enabled,
-		Bind:      src.Bind,
-		PublicURL: src.PublicURL,
-		Clients:   make(map[string]ClientRecord, len(src.Clients)),
+		Enabled:        src.Enabled,
+		Bind:           src.Bind,
+		PublicURL:      src.PublicURL,
+		TrustedProxies: append([]string(nil), src.TrustedProxies...),
+		Clients:        make(map[string]ClientRecord, len(src.Clients)),
 	}
 	for k, v := range src.Clients {
 		cp := v
@@ -374,4 +393,33 @@ func isLoopbackHost(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// ParseTrustedProxies 解析并校验可信代理 IP/CIDR 列表（仅合法条目生效）
+func ParseTrustedProxies(raw []string) []*net.IPNet {
+	if len(raw) == 0 {
+		return nil
+	}
+	nets := make([]*net.IPNet, 0, len(raw))
+	for _, item := range raw {
+		s := strings.TrimSpace(item)
+		if s == "" {
+			continue
+		}
+		if _, cidr, err := net.ParseCIDR(s); err == nil {
+			nets = append(nets, cidr)
+			continue
+		}
+		ip := net.ParseIP(s)
+		if ip == nil {
+			continue
+		}
+		bits := 128
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+			bits = 32
+		}
+		nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+	}
+	return nets
 }

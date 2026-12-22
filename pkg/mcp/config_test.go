@@ -85,8 +85,11 @@ func TestConfigStore_LifecycleAndHotReload(t *testing.T) {
 		t.Fatalf("unexpected enabled cfg: %+v", cfg)
 	}
 
-	// AddClient
-	gen, err := store.AddClient("gemini")
+	// AddClient 默认要求 --redirect-uri 或显式 AllowAnyRedirect
+	if _, err := store.AddClient("missing-redirect", AddClientOptions{}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig when redirect_uri omitted, got %v", err)
+	}
+	gen, err := store.AddClient("gemini", AddClientOptions{AllowAnyRedirect: true})
 	if err != nil {
 		t.Fatalf("AddClient failed: %v", err)
 	}
@@ -107,7 +110,7 @@ func TestConfigStore_LifecycleAndHotReload(t *testing.T) {
 	}
 
 	// 重复 label 拒绝
-	if _, err := store.AddClient("Gemini"); !errors.Is(err, ErrClientExists) {
+	if _, err := store.AddClient("Gemini", AddClientOptions{AllowAnyRedirect: true}); !errors.Is(err, ErrClientExists) {
 		t.Fatalf("expected ErrClientExists, got %v", err)
 	}
 
@@ -131,7 +134,7 @@ func TestConfigStore_LifecycleAndHotReload(t *testing.T) {
 	}
 
 	// 外部写入新客户端（模拟另一个 CLI 进程免重启立即热加载，无需 sleep 等待 mtime）
-	gen2, err := store.AddClient("claude", "https://claude.ai/api/mcp/auth_callback")
+	gen2, err := store.AddClient("claude", AddClientOptions{RedirectURIs: []string{"https://claude.ai/api/mcp/auth_callback"}})
 	if err != nil {
 		t.Fatalf("AddClient claude failed: %v", err)
 	}
@@ -189,6 +192,23 @@ func TestConfigStore_CorruptedFileReturnsError(t *testing.T) {
 	if _, err := store.Load(); err == nil {
 		t.Fatal("expected parse error for corrupted mcp.json")
 	}
+
+	// P1-1: 0 字节或纯空白文件必须返回解析错误，绝不能误判为空配置清空活跃 token
+	for _, raw := range []string{"", "   \n\t "} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Load(); err == nil {
+			t.Fatalf("expected error for empty/whitespace mcp.json (%q)", raw)
+		}
+	}
+}
+
+func TestParseTrustedProxies(t *testing.T) {
+	nets := ParseTrustedProxies([]string{"127.0.0.1", "172.19.0.0/16", "invalid-entry", "::1", ""})
+	if len(nets) != 3 {
+		t.Fatalf("expected 3 valid proxy entries, got %d", len(nets))
+	}
 }
 
 func TestConfigStore_ConcurrentMultiInstanceUpdates(t *testing.T) {
@@ -201,7 +221,7 @@ func TestConfigStore_ConcurrentMultiInstanceUpdates(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			s := NewConfigStore(dir)
-			_, err := s.AddClient("client-" + string(rune('a'+idx)))
+			_, err := s.AddClient("client-"+string(rune('a'+idx)), AddClientOptions{RedirectURIs: []string{"https://example.com/cb"}})
 			if err != nil {
 				errCh <- err
 			}

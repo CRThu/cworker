@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -278,11 +280,49 @@ func removeDirFromUserPath(dir string) error {
 	return nil
 }
 
-// configureFirewallRule 自动调用 netsh 配置仅放行 Worker 端口的入站规则（避免全端口放行误暴露内部 MCP 等端口）
-func configureFirewallRule(exePath string, port int) error {
-	if port <= 0 {
-		port = protocol.DefaultPort
+func resolveFirewallPorts(workerPort, mcpPort int) string {
+	if workerPort <= 0 {
+		workerPort = protocol.DefaultPort
 	}
+	if mcpPort <= 0 || mcpPort == workerPort {
+		return strconv.Itoa(workerPort)
+	}
+	return fmt.Sprintf("%d,%d", workerPort, mcpPort)
+}
+
+func parseBindPort(bind string) (port int, loopback bool, err error) {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(bind))
+	if err != nil {
+		return 0, false, err
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p <= 0 || p > 65535 {
+		return 0, false, fmt.Errorf("invalid port %q", portStr)
+	}
+	isLoop := strings.EqualFold(host, "localhost")
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		isLoop = true
+	}
+	return p, isLoop, nil
+}
+
+func resolveConfiguredMCPPort(dataDir string) int {
+	if dataDir == "" {
+		return protocol.DefaultMCPPort
+	}
+	cfg, err := mcpserver.NewConfigStore(dataDir).Load()
+	if err != nil || cfg.Bind == "" {
+		return protocol.DefaultMCPPort
+	}
+	if p, _, err := parseBindPort(cfg.Bind); err == nil {
+		return p
+	}
+	return protocol.DefaultMCPPort
+}
+
+// configureFirewallRule 自动调用 netsh 配置仅放行 Worker 端口与 MCP 端口的 TCP 入站规则（不暴露 19001 Web UI 等无关端口）
+func configureFirewallRule(exePath string, workerPort, mcpPort int) error {
+	ports := resolveFirewallPorts(workerPort, mcpPort)
 	_ = exec.Command("netsh.exe", "advfirewall", "firewall", "delete", "rule", "name=cworker").Run()
 
 	cmd := exec.Command("netsh.exe", "advfirewall", "firewall", "add", "rule",
@@ -290,7 +330,7 @@ func configureFirewallRule(exePath string, port int) error {
 		"dir=in",
 		"action=allow",
 		"protocol=TCP",
-		fmt.Sprintf("localport=%d", port),
+		"localport="+ports,
 		fmt.Sprintf("program=%s", exePath),
 		"enable=yes",
 		"description=cworker - Distributed Agent Service",
@@ -353,11 +393,12 @@ var serviceInstallCmd = &cobra.Command{
 			fmt.Println("[OK] 3. Windows SCM failure recovery configured (1000ms auto-restart).")
 		}
 
-		// 4. 自动配置 Windows Defender 防火墙入站放行（仅放行 Worker 端口）
-		if err := configureFirewallRule(targetExe, svcPort); err != nil {
+		// 4. 自动配置 Windows Defender 防火墙入站放行（放行 Worker 与 MCP TCP 端口，默认 19000,19002）
+		mcpPort := resolveConfiguredMCPPort(protocol.DefaultDataDir())
+		if err := configureFirewallRule(targetExe, svcPort, mcpPort); err != nil {
 			fmt.Printf("[WARN] Note: could not add firewall rule automatically: %v\n", err)
 		} else {
-			fmt.Println("[OK] 4. Windows Firewall inbound rule 'cworker' created.")
+			fmt.Printf("[OK] 4. Windows Firewall inbound rule 'cworker' created (TCP %s).\n", resolveFirewallPorts(svcPort, mcpPort))
 		}
 
 		// 5. 自动注册到用户 PATH 环境变量

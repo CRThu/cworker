@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -509,6 +510,17 @@ func (c *Client) RunJobWithContext(ctx context.Context, req protocol.RunJobReque
 	}
 
 	req.Node = rt.Name
+	if req.User != "" && strings.TrimSpace(req.User) == "" {
+		return nil, fmt.Errorf("user cannot be empty or whitespace-only (omit user for SYSTEM, use %q for active session, or specify a username)", protocol.ActiveUserSession)
+	}
+	req.User = strings.TrimSpace(req.User)
+	// 防静默降级：若请求指定了 --user，先核验目标 Worker 声明了 run_as_user 能力；
+	// 老版本 Worker 会忽略未知 JSON 字段并偷偷以 SYSTEM 执行，必须在此熔断拒绝。
+	if req.User != "" {
+		if err := c.ensureWorkerCapability(ctx, rt, protocol.CapabilityRunAsUser); err != nil {
+			return nil, err
+		}
+	}
 	data, _ := json.Marshal(req)
 
 	resp, err := c.doRequestWithContext(ctx, rt, http.MethodPost, "/api/v1/jobs/run", bytes.NewReader(data))
@@ -518,8 +530,8 @@ func (c *Client) RunJobWithContext(ctx context.Context, req protocol.RunJobReque
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("run job failed (%d): %s", resp.StatusCode, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("run job failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	var info protocol.JobInfo
@@ -549,6 +561,31 @@ func (c *Client) RunJobWithContext(ctx context.Context, req protocol.RunJobReque
 	}
 
 	return &info, nil
+}
+
+func (c *Client) ensureWorkerCapability(ctx context.Context, rt *ResolvedTarget, capability string) error {
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	resp, err := c.doRequestWithContext(probeCtx, rt, http.MethodGet, "/api/v1/health", nil)
+	if err != nil {
+		return fmt.Errorf("probe worker %s capability %q failed: %w", rt.Name, capability, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("probe worker %s capability %q failed (%d): %s", rt.Name, capability, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var info protocol.NodeInfo
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&info); err != nil {
+		return fmt.Errorf("decode worker %s health failed: %w", rt.Name, err)
+	}
+	if !slices.Contains(info.Capabilities, capability) {
+		return fmt.Errorf("worker %q (version %s) does not support --user (missing capability %q); upgrade the remote worker before retrying", rt.Name, info.Version, capability)
+	}
+	return nil
 }
 
 // ListJobs 查询指定节点或全集群所有已知在线 Worker 的任务列表 (targetNode 可选)
@@ -1750,8 +1787,12 @@ func (c *Client) CatWithSlice(ctx context.Context, node, path string, opts proto
 		return err
 	}
 
-	// 防御性优雅降级：若远端 Worker 是未升级老版本 (返回 404 Not Found)，直接流式落盘至临时文件再切片，零全量内存缓冲
-	if resp.StatusCode == http.StatusNotFound {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	bodyText := strings.TrimSpace(string(body))
+
+	// 防御性优雅降级：仅当远端 Worker 因未升级缺少 /api/v1/fs/cat 路由（Go mux 返回 "404 page not found" 或空 404 体）时回退下载切片，
+	// 避免普通 "file not found" 也创建临时文件并重发下载请求。
+	if resp.StatusCode == http.StatusNotFound && (bodyText == "" || strings.Contains(bodyText, "404 page not found")) {
 		tmpFile, tErr := os.CreateTemp("", "cworker-cat-fallback-*.tmp")
 		if tErr == nil {
 			defer os.Remove(tmpFile.Name())
@@ -1771,8 +1812,7 @@ func (c *Client) CatWithSlice(ctx context.Context, node, path string, opts proto
 		}
 	}
 
-	body, _ := io.ReadAll(resp.Body)
-	return fmt.Errorf("cat remote file failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	return fmt.Errorf("cat remote file failed (%d): %s", resp.StatusCode, bodyText)
 }
 
 // Hash 获取远端节点或本地路径的文件/目录 SHA-256 清单 (统一本地与远端，支持进度追踪)

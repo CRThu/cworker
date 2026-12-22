@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,8 @@ const (
 	refreshTokenTTL           = 30 * 24 * time.Hour
 	maxPendingCodes           = 256
 	maxPendingCodesPerClient  = 16
+	maxTokenPairsPerClient    = 64
+	maxConsumedRefreshEntries = 4096
 	maxOAuthFormBytes         = 64 * 1024
 	rateLimitWindow           = 1 * time.Minute
 	maxAuthRequestsPerWindow  = 60
@@ -56,12 +59,22 @@ type storedToken struct {
 	Scope     string    `json:"scope"`
 	Resource  string    `json:"resource,omitempty"`
 	PairHash  string    `json:"pair_hash,omitempty"` // 关联的另一个 token hash，用于轮换/级联吊销
+	FamilyID  string    `json:"family_id,omitempty"` // 刷新链族 ID，用于重放检测后整族吊销
 	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type consumedRefreshEntry struct {
+	clientID  string
+	familyID  string
+	expiresAt time.Time
 }
 
 // TokenStore 持久化已签发 OAuth Token 的 SHA-256 哈希（绝不落盘明文）
 type TokenStore struct {
 	file *jsonFileStore[map[string]storedToken]
+
+	consumedMu sync.Mutex
+	consumed   map[string]consumedRefreshEntry
 }
 
 // DefaultTokensPath 返回指定 dataDir 下的 mcp_tokens.json 路径
@@ -83,6 +96,7 @@ func NewTokenStore(dataDir string) *TokenStore {
 			},
 			cloneTokenMap,
 		),
+		consumed: map[string]consumedRefreshEntry{},
 	}
 }
 
@@ -119,7 +133,7 @@ type tokenPair struct {
 	refreshEntry storedToken
 }
 
-func newTokenPair(clientID, scope, resource string, now time.Time) (tokenPair, error) {
+func newTokenPair(clientID, scope, resource, familyID string, now time.Time) (tokenPair, error) {
 	accessRaw, err := randomHex(32)
 	if err != nil {
 		return tokenPair{}, err
@@ -127,6 +141,12 @@ func newTokenPair(clientID, scope, resource string, now time.Time) (tokenPair, e
 	refreshRaw, err := randomHex(32)
 	if err != nil {
 		return tokenPair{}, err
+	}
+	if familyID == "" {
+		familyID, err = randomHex(16)
+		if err != nil {
+			return tokenPair{}, err
+		}
 	}
 	accessToken := "cwa_" + accessRaw
 	refreshToken := "cwr_" + refreshRaw
@@ -143,6 +163,7 @@ func newTokenPair(clientID, scope, resource string, now time.Time) (tokenPair, e
 			Scope:     scope,
 			Resource:  resource,
 			PairHash:  refreshHash,
+			FamilyID:  familyID,
 			ExpiresAt: now.Add(accessTokenTTL),
 		},
 		refreshEntry: storedToken{
@@ -151,14 +172,85 @@ func newTokenPair(clientID, scope, resource string, now time.Time) (tokenPair, e
 			Scope:     scope,
 			Resource:  resource,
 			PairHash:  accessHash,
+			FamilyID:  familyID,
 			ExpiresAt: now.Add(refreshTokenTTL),
 		},
 	}, nil
 }
 
-// IssuePair 签发一组新的 access_token + refresh_token（落盘仅存哈希）
+func evictExcessClientPairs(tokens map[string]storedToken, clientID string, maxPairs int) {
+	type refreshItem struct {
+		hash      string
+		pairHash  string
+		expiresAt time.Time
+	}
+	var items []refreshItem
+	for h, tok := range tokens {
+		if tok.ClientID == clientID && tok.Kind == tokenKindRefresh {
+			items = append(items, refreshItem{hash: h, pairHash: tok.PairHash, expiresAt: tok.ExpiresAt})
+		}
+	}
+	if len(items) <= maxPairs {
+		return
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].expiresAt.Before(items[j].expiresAt)
+	})
+	removeCount := len(items) - maxPairs
+	for i := 0; i < removeCount; i++ {
+		delete(tokens, items[i].hash)
+		if items[i].pairHash != "" {
+			delete(tokens, items[i].pairHash)
+		}
+	}
+}
+
+func (s *TokenStore) recordConsumedRefresh(hash, clientID, familyID string, expiresAt, now time.Time) {
+	if familyID == "" {
+		return
+	}
+	s.consumedMu.Lock()
+	defer s.consumedMu.Unlock()
+	if len(s.consumed) >= maxConsumedRefreshEntries {
+		for k, v := range s.consumed {
+			if !v.expiresAt.After(now) {
+				delete(s.consumed, k)
+			}
+		}
+		if len(s.consumed) >= maxConsumedRefreshEntries {
+			for k := range s.consumed {
+				delete(s.consumed, k)
+				break
+			}
+		}
+	}
+	s.consumed[hash] = consumedRefreshEntry{
+		clientID:  clientID,
+		familyID:  familyID,
+		expiresAt: expiresAt,
+	}
+}
+
+func (s *TokenStore) lookupConsumedFamily(hash, clientID string, now time.Time) (string, bool) {
+	s.consumedMu.Lock()
+	defer s.consumedMu.Unlock()
+	entry, ok := s.consumed[hash]
+	if !ok {
+		return "", false
+	}
+	if !entry.expiresAt.After(now) {
+		delete(s.consumed, hash)
+		return "", false
+	}
+	if entry.clientID != clientID {
+		return "", false
+	}
+	return entry.familyID, true
+}
+
+// IssuePair 签发一组新的 access_token + refresh_token（落盘仅存哈希，并限制单客户端活跃对数）
 func (s *TokenStore) IssuePair(clientID, scope, resource string, now time.Time) (accessToken, refreshToken string, expiresIn int, err error) {
-	pair, err := newTokenPair(clientID, scope, resource, now)
+	pair, err := newTokenPair(clientID, scope, resource, "", now)
 	if err != nil {
 		return "", "", 0, err
 	}
@@ -166,6 +258,7 @@ func (s *TokenStore) IssuePair(clientID, scope, resource string, now time.Time) 
 		purgeExpiredTokens(*tokens, now)
 		(*tokens)[pair.accessHash] = pair.accessEntry
 		(*tokens)[pair.refreshHash] = pair.refreshEntry
+		evictExcessClientPairs(*tokens, clientID, maxTokenPairsPerClient)
 		return true, nil
 	}, nil)
 	if err != nil {
@@ -201,21 +294,37 @@ func (s *TokenStore) LookupAccessToken(token string, now time.Time) (storedToken
 	return tok, true, nil
 }
 
-// RotatePair 在单次文件锁事务内原子消费旧 refresh_token（及其配对 access_token）并签发新 token 对
+// RotatePair 在单次文件锁事务内原子消费旧 refresh_token（及其配对 access_token）并签发新 token 对；
+// 若检测到已轮换 refresh_token 被重放，立即吊销同一 family_id 下的所有活跃令牌（OAuth 2.1 BCP）。
 func (s *TokenStore) RotatePair(clientID, refreshToken string, now time.Time) (accessToken, newRefreshToken string, expiresIn int, scope string, ok bool, err error) {
 	if refreshToken == "" {
 		return "", "", 0, "", false, nil
 	}
 	// 先生成随机串与哈希，避免在持锁区内做 CSPRNG I/O
-	pair, err := newTokenPair(clientID, "", "", now)
+	pair, err := newTokenPair(clientID, "", "", "", now)
 	if err != nil {
 		return "", "", 0, "", false, err
 	}
 	oldHash := HashSecret(refreshToken)
+	var consumedFamily string
+	var consumedExpires time.Time
 
 	err = s.file.mutate(func(tokens *map[string]storedToken) (bool, error) {
 		tok, exists := (*tokens)[oldHash]
-		if !exists || tok.Kind != tokenKindRefresh || tok.ClientID != clientID {
+		if !exists {
+			if famID, replayed := s.lookupConsumedFamily(oldHash, clientID, now); replayed {
+				revoked := false
+				for h, t := range *tokens {
+					if t.ClientID == clientID && t.FamilyID == famID {
+						delete(*tokens, h)
+						revoked = true
+					}
+				}
+				return revoked, nil
+			}
+			return false, nil
+		}
+		if tok.Kind != tokenKindRefresh || tok.ClientID != clientID {
 			return false, nil
 		}
 		// 无论是否过期均先消费旧 refresh_token 与其配对 access_token
@@ -227,11 +336,15 @@ func (s *TokenStore) RotatePair(clientID, refreshToken string, now time.Time) (a
 		if !tok.ExpiresAt.After(now) {
 			return true, nil
 		}
+		consumedFamily = tok.FamilyID
+		consumedExpires = tok.ExpiresAt
 		scope = tok.Scope
 		pair.accessEntry.Scope = tok.Scope
 		pair.accessEntry.Resource = tok.Resource
+		pair.accessEntry.FamilyID = tok.FamilyID
 		pair.refreshEntry.Scope = tok.Scope
 		pair.refreshEntry.Resource = tok.Resource
+		pair.refreshEntry.FamilyID = tok.FamilyID
 		(*tokens)[pair.accessHash] = pair.accessEntry
 		(*tokens)[pair.refreshHash] = pair.refreshEntry
 		ok = true
@@ -240,6 +353,7 @@ func (s *TokenStore) RotatePair(clientID, refreshToken string, now time.Time) (a
 	if err != nil || !ok {
 		return "", "", 0, "", false, err
 	}
+	s.recordConsumedRefresh(oldHash, clientID, consumedFamily, consumedExpires, now)
 	return pair.accessToken, pair.refreshToken, int(accessTokenTTL.Seconds()), scope, true, nil
 }
 
@@ -312,6 +426,48 @@ func clientIP(remoteAddr string) string {
 		return host
 	}
 	return remoteAddr
+}
+
+func isTrustedProxy(ip net.IP, trusted []*net.IPNet) bool {
+	if ip == nil || len(trusted) == 0 {
+		return false
+	}
+	for _, cidr := range trusted {
+		if cidr.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveClientIP 仅在直连来源命中 trusted_proxies 时解析 X-Forwarded-For / X-Real-IP，严防伪造 IP 绕过限流。
+func (o *OAuthServer) resolveClientIP(r *http.Request) string {
+	remote := clientIP(r.RemoteAddr)
+	cfg, err := o.configStore.Load()
+	if err != nil || len(cfg.TrustedProxies) == 0 {
+		return remote
+	}
+	trusted := ParseTrustedProxies(cfg.TrustedProxies)
+	if !isTrustedProxy(net.ParseIP(remote), trusted) {
+		return remote
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			candidate := strings.TrimSpace(parts[i])
+			ip := net.ParseIP(candidate)
+			if ip == nil {
+				continue
+			}
+			if !isTrustedProxy(ip, trusted) {
+				return candidate
+			}
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xri) != nil {
+		return xri
+	}
+	return remote
 }
 
 func (o *OAuthServer) allowRate(key string, now time.Time) bool {
@@ -481,7 +637,14 @@ func (o *OAuthServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := o.now()
-	if !o.allowRate("authorize:"+clientIP(r.RemoteAddr), now) {
+	q := r.URL.Query()
+	clientID := strings.TrimSpace(q.Get("client_id"))
+	ip := o.resolveClientIP(r)
+	rateKey := "authorize:" + ip
+	if clientID != "" {
+		rateKey += ":" + clientID
+	}
+	if !o.allowRate(rateKey, now) {
 		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "rate limit exceeded")
 		return
 	}
@@ -490,9 +653,7 @@ func (o *OAuthServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	q := r.URL.Query()
 	responseType := q.Get("response_type")
-	clientID := strings.TrimSpace(q.Get("client_id"))
 	redirectURI := strings.TrimSpace(q.Get("redirect_uri"))
 	state := q.Get("state")
 	codeChallenge := strings.TrimSpace(q.Get("code_challenge"))
@@ -522,9 +683,14 @@ func (o *OAuthServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	// 若该客户端登记了 redirect_uris 白名单，严格要求完全精确匹配（防 Open Redirect）
-	if len(clientRec.RedirectURIs) > 0 && !containsExact(clientRec.RedirectURIs, redirectURI) {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "redirect_uri is not registered for this client")
+	// 默认严格要求精确匹配已登记的 redirect_uris；仅当客户端显式标记 allow_any_redirect 时放行任意合法 URL
+	if len(clientRec.RedirectURIs) > 0 {
+		if !containsExact(clientRec.RedirectURIs, redirectURI) {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "redirect_uri is not registered for this client")
+			return
+		}
+	} else if !clientRec.AllowAnyRedirect {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "client has no registered redirect_uri")
 		return
 	}
 
@@ -596,10 +762,6 @@ func (o *OAuthServer) authenticateClientPost(w http.ResponseWriter, r *http.Requ
 		writeOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "POST required")
 		return "", false
 	}
-	if !o.allowRate("post:"+r.URL.Path+":"+clientIP(r.RemoteAddr), o.now()) {
-		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "rate limit exceeded")
-		return "", false
-	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthFormBytes)
 	if err := r.ParseForm(); err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "invalid form body")
@@ -607,7 +769,16 @@ func (o *OAuthServer) authenticateClientPost(w http.ResponseWriter, r *http.Requ
 	}
 	clientID, clientSecret, err := extractClientCredentials(r)
 	if err != nil {
+		if !o.allowRate("post:"+r.URL.Path+":"+o.resolveClientIP(r)+":_anon", o.now()) {
+			writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "rate limit exceeded")
+			return "", false
+		}
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", err.Error())
+		return "", false
+	}
+	// 按 (端点, 来源IP, clientID) 分桶限流，避免反代下单个客户端异常洪峰锁死其他合法客户端
+	if !o.allowRate("post:"+r.URL.Path+":"+o.resolveClientIP(r)+":"+clientID, o.now()) {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "rate limit exceeded")
 		return "", false
 	}
 	ok, err := o.configStore.VerifyClientSecret(clientID, clientSecret)
@@ -709,8 +880,11 @@ func (o *OAuthServer) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_ = o.tokenStore.RevokeToken(clientID, strings.TrimSpace(r.PostForm.Get("token")), o.now())
-	// RFC 7009：吊销端点对不存在或已失效的 token 仍返回 200 OK
+	if err := o.tokenStore.RevokeToken(clientID, strings.TrimSpace(r.PostForm.Get("token")), o.now()); err != nil {
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to persist token revocation")
+		return
+	}
+	// RFC 7009：吊销端点对不存在或已失效的 token 仍返回 200 OK；仅持久化失败显式报错
 	w.WriteHeader(http.StatusOK)
 }
 

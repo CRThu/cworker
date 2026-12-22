@@ -112,11 +112,13 @@ func (s *jsonFileStore[T]) loadLocked() (T, error) {
 	}
 
 	val := s.newDefault()
-	if len(strings.TrimSpace(string(data))) > 0 {
-		if err := json.Unmarshal(data, &val); err != nil {
-			var zero T
-			return zero, fmt.Errorf("parse %s %q failed: %w", s.label, s.path, err)
-		}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		var zero T
+		return zero, fmt.Errorf("parse %s %q failed: file is empty", s.label, s.path)
+	}
+	if err := json.Unmarshal(data, &val); err != nil {
+		var zero T
+		return zero, fmt.Errorf("parse %s %q failed: %w", s.label, s.path, err)
 	}
 	if s.normalize != nil {
 		s.normalize(&val)
@@ -145,6 +147,8 @@ func (s *jsonFileStore[T]) saveLocked(val T) error {
 	return nil
 }
 
+// atomicWriteFile 原子写入目标文件。
+// 注意：Windows 下 os.File.Chmod(0600) 仅影响只读位而不修改 NTFS ACL，请勿将 --data-dir 置于多用户共享目录。
 func atomicWriteFile(target string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(target)
 	tmp, err := os.CreateTemp(dir, filepath.Base(target)+".*.tmp")
