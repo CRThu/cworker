@@ -831,3 +831,101 @@ func TestMCPServer_IntegrationWithRealWorker(t *testing.T) {
 		t.Fatalf("expected whitespace-only user to fail, got: %+v", wsRes)
 	}
 }
+
+func TestServerToolMetadataAndAnnotations(t *testing.T) {
+	t.Setenv("USERPROFILE", t.TempDir())
+	dataDir := t.TempDir()
+	srv, err := NewServer(ServerOptions{
+		DataDir: dataDir,
+		Bind:    "127.0.0.1:0",
+		Backend: &mockBackend{knownNodes: map[string]protocol.KnownNode{}},
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+
+	ctx := context.Background()
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := srv.mcpServer.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server connect failed: %v", err)
+	}
+	defer ss.Close()
+
+	cli := mcp.NewClient(&mcp.Implementation{Name: "meta-test", Version: "1.0.0"}, nil)
+	cs, err := cli.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client connect failed: %v", err)
+	}
+	defer cs.Close()
+
+	initRes := cs.InitializeResult()
+	if initRes == nil || !strings.Contains(initRes.Instructions, "NATIVE PHYSICAL HOSTS") || !strings.Contains(initRes.Instructions, "NO container, VM, or sandbox") {
+		t.Fatalf("expected physical host warning in Instructions, got: %+v", initRes)
+	}
+
+	toolsRes, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools failed: %v", err)
+	}
+	if len(toolsRes.Tools) != 7 {
+		t.Fatalf("expected 7 tools, got %d", len(toolsRes.Tools))
+	}
+
+	wantReadOnly := map[string]bool{
+		"list_nodes":   true,
+		"list_jobs":    true,
+		"get_job_logs": true,
+		"list_dir":     true,
+		"read_file":    true,
+		"run_command":  false,
+		"kill_job":     false,
+	}
+	for _, tool := range toolsRes.Tools {
+		expectedRO, ok := wantReadOnly[tool.Name]
+		if !ok {
+			t.Fatalf("unexpected tool %q", tool.Name)
+		}
+		if tool.Annotations == nil {
+			t.Fatalf("tool %q missing Annotations", tool.Name)
+		}
+		if tool.Annotations.ReadOnlyHint != expectedRO {
+			t.Fatalf("tool %q ReadOnlyHint=%v, want %v", tool.Name, tool.Annotations.ReadOnlyHint, expectedRO)
+		}
+		if !expectedRO {
+			if tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint {
+				t.Fatalf("write tool %q must set DestructiveHint=true", tool.Name)
+			}
+			if !strings.Contains(tool.Description, "native physical") || !strings.Contains(tool.Description, "irreversible") {
+				t.Fatalf("write tool %q description missing physical host/irreversible warning: %q", tool.Name, tool.Description)
+			}
+		}
+		if tool.Name == "run_command" {
+			if tool.Annotations.OpenWorldHint == nil || !*tool.Annotations.OpenWorldHint {
+				t.Fatalf("run_command must set OpenWorldHint=true")
+			}
+			if !strings.Contains(tool.Description, "System32") || !strings.Contains(tool.Description, "NO sandbox") {
+				t.Fatalf("run_command description missing sandbox/System32 context: %q", tool.Description)
+			}
+			schemaBytes, _ := json.Marshal(tool.InputSchema)
+			schemaStr := string(schemaBytes)
+			for _, needle := range []string{"ErrorActionPreference", "non-elevated", "D:/dir", "/d/dir"} {
+				if !strings.Contains(schemaStr, needle) {
+					t.Fatalf("run_command input schema missing %q: %s", needle, schemaStr)
+				}
+			}
+		}
+		if tool.Name == "list_dir" && !strings.Contains(tool.Description, "1000 entries") {
+			t.Fatalf("list_dir description missing 1000-entry cap: %q", tool.Description)
+		}
+		if tool.Name == "read_file" && !strings.Contains(tool.Description, "last 64KB") {
+			t.Fatalf("read_file description missing last-64KB note: %q", tool.Description)
+		}
+		if tool.Name == "get_job_logs" || tool.Name == "kill_job" {
+			schemaBytes, _ := json.Marshal(tool.InputSchema)
+			if !strings.Contains(string(schemaBytes), "omit for local node") {
+				t.Fatalf("%s input schema missing local-node fallback note: %s", tool.Name, string(schemaBytes))
+			}
+		}
+	}
+}

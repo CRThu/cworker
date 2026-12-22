@@ -193,8 +193,12 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		Name:    "cworker",
 		Version: protocol.Version,
 	}, &mcp.ServerOptions{
-		Instructions: "Remote control tools for cworker cluster nodes. Call list_nodes first to discover known node names. Short commands can use wait=true; long-running jobs should use wait=false and be polled with list_jobs/get_job_logs.",
-		Logger:       logger,
+		Instructions: "Remote control tools for cworker cluster nodes on NATIVE PHYSICAL HOSTS (NO container, VM, or sandbox — file changes and process kills are irreversible). " +
+			"Always ask the user for explicit confirmation before destructive actions (deleting/overwriting non-temp paths or killing unknown jobs). " +
+			"Call list_nodes first to discover known node names; only registered nodes are allowed. " +
+			"On Windows, commands run as LocalSystem (SYSTEM) by default without user PATH or %USERPROFILE% and default to System32 if dir is omitted — always pass dir, and pass user='*' (or a logged-in username) when user environment is needed (fails explicitly on 0/multiple sessions, never falls back to SYSTEM). " +
+			"Short commands can use wait=true (default 120s); long-running jobs should use wait=false and be polled with list_jobs/get_job_logs.",
+		Logger: logger,
 	})
 	s.registerTools(mcpSrv)
 	s.mcpServer = mcpSrv
@@ -331,9 +335,9 @@ type ListNodesOutput struct {
 type RunCommandInput struct {
 	Node           string `json:"node,omitempty" jsonschema:"Target node name from list_nodes; omit for local node"`
 	Command        string `json:"command" jsonschema:"Shell command to execute on the target node"`
-	Shell          string `json:"shell,omitempty" jsonschema:"Shell to use: cmd (default), pwsh, powershell, or bash"`
-	Dir            string `json:"dir,omitempty" jsonschema:"Working directory on the target node (strongly recommended)"`
-	User           string `json:"user,omitempty" jsonschema:"Optional Windows user to execute as: '*' for the active logged-in user, or a specific logged-in username when multiple sessions exist. Omit to run as the worker service account (SYSTEM)."`
+	Shell          string `json:"shell,omitempty" jsonschema:"Shell to use: cmd (default; fast, %VAR%, dir, &&), pwsh or powershell (for cmdlets/pipelines; sets UTF-8, $ErrorActionPreference='Stop', and exit code propagation), or bash (WSL/Git Bash/Linux)"`
+	Dir            string `json:"dir,omitempty" jsonschema:"Working directory on the target node (strongly recommended; defaults to System32 on Windows services). Supports D:/dir, D:\\dir, and /d/dir."`
+	User           string `json:"user,omitempty" jsonschema:"Optional Windows logged-in user: '*' for the single active session, or a specific username when multiple sessions exist. Runs with a non-elevated UAC token, User PATH, and %USERPROFILE%; fails explicitly on 0/multiple/empty values and never falls back to SYSTEM. Omit to run as SYSTEM (no User PATH or user profile)."`
 	Name           string `json:"name,omitempty" jsonschema:"Optional human-readable job name"`
 	Wait           *bool  `json:"wait,omitempty" jsonschema:"Wait synchronously for completion (default true). Set false for long-running jobs to return job_id immediately."`
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Sync wait timeout in seconds (default 120, max 300). On timeout the job keeps running in background and returns job_id."`
@@ -360,7 +364,7 @@ type ListJobsOutput struct {
 }
 
 type GetJobLogsInput struct {
-	Node  string `json:"node,omitempty" jsonschema:"Target node name where the job runs"`
+	Node  string `json:"node,omitempty" jsonschema:"Target node name returned by run_command or list_jobs; omit for local node"`
 	JobID string `json:"job_id" jsonschema:"Job ID returned by run_command or list_jobs"`
 	Tail  int    `json:"tail,omitempty" jsonschema:"Return last N lines (default 100 when no slice option is provided)"`
 	Head  int    `json:"head,omitempty" jsonschema:"Return first N lines"`
@@ -376,7 +380,7 @@ type GetJobLogsOutput struct {
 }
 
 type KillJobInput struct {
-	Node  string `json:"node,omitempty" jsonschema:"Target node name where the job runs"`
+	Node  string `json:"node,omitempty" jsonschema:"Target node name returned by run_command or list_jobs; omit for local node"`
 	JobID string `json:"job_id" jsonschema:"Job ID to terminate"`
 }
 
@@ -386,8 +390,8 @@ type KillJobOutput struct {
 
 type ListDirInput struct {
 	Node      string `json:"node,omitempty" jsonschema:"Target node name from list_nodes; omit for local node"`
-	Path      string `json:"path" jsonschema:"Directory path on the target node"`
-	Recursive bool   `json:"recursive,omitempty" jsonschema:"List recursively"`
+	Path      string `json:"path" jsonschema:"Directory path on the target node (supports D:/dir, D:\\dir, and /d/dir)"`
+	Recursive bool   `json:"recursive,omitempty" jsonschema:"List recursively (capped at 1000 entries; avoid on large roots like C:\\)"`
 }
 
 type ListDirOutput struct {
@@ -397,7 +401,7 @@ type ListDirOutput struct {
 
 type ReadFileInput struct {
 	Node  string `json:"node,omitempty" jsonschema:"Target node name from list_nodes; omit for local node"`
-	Path  string `json:"path" jsonschema:"File path on the target node"`
+	Path  string `json:"path" jsonschema:"File path on the target node (supports D:/dir, D:\\dir, and /d/dir)"`
 	Tail  int    `json:"tail,omitempty" jsonschema:"Return last N lines"`
 	Head  int    `json:"head,omitempty" jsonschema:"Return first N lines"`
 	Lines string `json:"lines,omitempty" jsonschema:"Line range like 100:200, 50:, or :30"`
@@ -411,40 +415,83 @@ type ReadFileOutput struct {
 	Truncated bool   `json:"truncated,omitempty"`
 }
 
+func boolPtr(v bool) *bool { return &v }
+
 func (s *Server) registerTools(srv *mcp.Server) {
+	closedWorld := boolPtr(false)
+	openWorld := boolPtr(true)
+	destructive := boolPtr(true)
+
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_nodes",
 		Description: "List all known cworker nodes with online status, OS version, active job count, and CPU/memory metrics. Never exposes node authentication tokens.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:         "List Cluster Nodes",
+			ReadOnlyHint:  true,
+			OpenWorldHint: closedWorld,
+		},
 	}, s.handleListNodes)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "run_command",
-		Description: "Execute a command on a known cworker node. Defaults to wait=true (120s timeout). On timeout it does NOT kill the job — it returns status=RUNNING with job_id so you can poll with get_job_logs or stop with kill_job. Completed/failed non-truncated jobs are auto-cleaned immediately; truncated outputs (>64KB) keep full logs on disk for get_job_logs.",
+		Description: "Execute a shell command directly on a native physical cworker node (NO sandbox/container; changes are irreversible — confirm destructive actions with the user first). On Windows, defaults to LocalSystem (SYSTEM) without user PATH/%USERPROFILE% and System32 when dir is omitted; pass dir and optionally user='*' (never falls back to SYSTEM). Defaults to wait=true (120s timeout); on timeout it does NOT kill the job — it returns status=RUNNING with job_id for get_job_logs/kill_job. Completed/failed non-truncated jobs are auto-cleaned immediately; truncated outputs (>64KB) keep full logs on disk for get_job_logs.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Run Command",
+			ReadOnlyHint:    false,
+			DestructiveHint: destructive,
+			OpenWorldHint:   openWorld,
+		},
 	}, s.handleRunCommand)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_jobs",
 		Description: "List running and recent jobs on a specific node or across all known cworker nodes.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:         "List Jobs",
+			ReadOnlyHint:  true,
+			OpenWorldHint: closedWorld,
+		},
 	}, s.handleListJobs)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_job_logs",
 		Description: "Read sliced log output from a job using head/tail/lines pagination. Single response is capped at 64KB.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:         "Get Job Logs",
+			ReadOnlyHint:  true,
+			OpenWorldHint: closedWorld,
+		},
 	}, s.handleGetJobLogs)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "kill_job",
-		Description: "Terminate a running job and its entire process tree on a cworker node.",
+		Description: "Terminate a running job and its entire process tree on a native physical cworker node (irreversible; confirm with the user before killing unknown jobs).",
+		Annotations: &mcp.ToolAnnotations{
+			Title:           "Kill Job",
+			ReadOnlyHint:    false,
+			DestructiveHint: destructive,
+			OpenWorldHint:   closedWorld,
+		},
 	}, s.handleKillJob)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_dir",
-		Description: "List files and directories on a known cworker node.",
+		Description: "List files and directories on a known cworker node. Single response is capped at 1000 entries; avoid recursive=true on large roots like C:\\.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:         "List Directory",
+			ReadOnlyHint:  true,
+			OpenWorldHint: closedWorld,
+		},
 	}, s.handleListDir)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "read_file",
-		Description: "Read a text file from a known cworker node with line-slicing options. Single response is capped at 64KB.",
+		Description: "Read a text file from a known cworker node with line-slicing options. Single response is capped at the last 64KB; use head/tail/lines for large files.",
+		Annotations: &mcp.ToolAnnotations{
+			Title:         "Read File",
+			ReadOnlyHint:  true,
+			OpenWorldHint: closedWorld,
+		},
 	}, s.handleReadFile)
 }
 
