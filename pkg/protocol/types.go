@@ -1,13 +1,17 @@
 package protocol
 
-import "time"
+import (
+	"os"
+	"path/filepath"
+	"time"
+)
 
 // 核心系统契约与协议常量 (SSOT 单一事实来源)
 const (
 	// Version 当前软件系统发布版本契约 (SSOT 单一事实来源)
-	Version = "1.10.3"
+	Version = "1.11.0"
 	// BuildDate 构建与发布日期契约 (SSOT 单一事实来源)
-	BuildDate = "2026-11-16"
+	BuildDate = "2026-12-22"
 	// DefaultPort Worker 默认监听端口
 	DefaultPort = 19000
 	// DefaultPortStr Worker 默认监听端口字符串形式
@@ -16,13 +20,30 @@ const (
 	DefaultUIPort = 19001
 	// DefaultUIPortStr Web UI 控制台默认监听端口字符串形式
 	DefaultUIPortStr = "19001"
+	// DefaultMCPPort MCP 远端服务默认监听端口
+	DefaultMCPPort = 19002
+	// DefaultMCPPortStr MCP 远端服务默认监听端口字符串形式
+	DefaultMCPPortStr = "19002"
 	// DefaultDataDirName 默认用户存储目录名称
 	DefaultDataDirName = ".cworker"
 	// TokenFileName 默认 Token 文件名
 	TokenFileName = "token"
 	// LedgerFileName 默认已知节点账本文件名
 	LedgerFileName = "nodes.json"
+	// MCPConfigFileName MCP 开关与 OAuth 客户端配置账本文件名
+	MCPConfigFileName = "mcp.json"
+	// MCPTokensFileName MCP 已签发 OAuth Token 哈希账本文件名
+	MCPTokensFileName = "mcp_tokens.json"
 )
+
+// DefaultDataDir 返回默认用户数据目录（~/.cworker；无法获取主目录时回退到 ./.cworker）
+func DefaultDataDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = "."
+	}
+	return filepath.Join(home, DefaultDataDirName)
+}
 
 // JobStatus 表示任务生命周期状态
 type JobStatus string

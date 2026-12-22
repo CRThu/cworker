@@ -119,11 +119,7 @@ func NewWorker(cfg Config) (*Worker, error) {
 	}
 
 	if cfg.DataDir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			home = "."
-		}
-		cfg.DataDir = filepath.Join(home, protocol.DefaultDataDirName)
+		cfg.DataDir = protocol.DefaultDataDir()
 	}
 
 	if cfg.Token == "" {

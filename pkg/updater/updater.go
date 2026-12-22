@@ -423,8 +423,7 @@ func (u *Updater) CheckRunningJobs(ctx context.Context) error {
 	}
 
 	// 读取本地 token (若存在)
-	home, _ := os.UserHomeDir()
-	tokenPath := filepath.Join(home, protocol.DefaultDataDirName, protocol.TokenFileName)
+	tokenPath := filepath.Join(protocol.DefaultDataDir(), protocol.TokenFileName)
 	if tok, err := os.ReadFile(tokenPath); err == nil {
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
 	}
@@ -615,8 +614,7 @@ func extractExeFromZip(zipData []byte) ([]byte, error) {
 
 // GetTargetExePaths 获取需要升级的目标路径（优先系统服务部署路径与当前运行文件）
 func GetTargetExePaths() (deployedExe string, currentExe string) {
-	home, _ := os.UserHomeDir()
-	deployedExe = filepath.Join(home, protocol.DefaultDataDirName, "bin", "cw.exe")
+	deployedExe = filepath.Join(protocol.DefaultDataDir(), "bin", "cw.exe")
 
 	cur, err := os.Executable()
 	if err == nil {
@@ -665,8 +663,7 @@ func ApplyAtomicReplace(targetExe string, newBytes []byte) error {
 
 // RestartWindowsService 重启 cworker 系统服务 (若已安装并运行)
 func RestartWindowsService() (bool, error) {
-	home, _ := os.UserHomeDir()
-	deployedExe := filepath.Join(home, protocol.DefaultDataDirName, "bin", "cw.exe")
+	deployedExe := filepath.Join(protocol.DefaultDataDir(), "bin", "cw.exe")
 
 	svcConfig := &service.Config{
 		Name:        "cworker",

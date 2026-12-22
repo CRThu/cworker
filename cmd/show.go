@@ -26,13 +26,10 @@ var showCmd = &cobra.Command{
 	Use:   "show",
 	Short: "查看本机节点名片、运行状态、各网卡 IP 与一键配对命令 (带 --refresh 轮换密钥)",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		homeDir, err := os.UserHomeDir()
-		if err != nil {
-			homeDir = "."
-		}
-		dataDir := filepath.Join(homeDir, protocol.DefaultDataDirName)
+		dataDir := protocol.DefaultDataDir()
 		tokenPath := filepath.Join(dataDir, protocol.TokenFileName)
 
+		var err error
 		var tokenStr string
 		if showRefresh {
 			tokenStr, err = worker.RefreshToken(dataDir)

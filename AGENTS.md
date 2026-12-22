@@ -116,3 +116,12 @@ cw rm -r -y workstation:D:/workspace/temp/
    ```go
    t.Setenv("USERPROFILE", t.TempDir())
    ```
+
+---
+
+## 四、内建远端 MCP 服务契约（`cw mcp`）
+
+* **同进程按需挂载**：默认关闭；仅当 `~/.cworker/mcp.json` 中 `enabled=true` 时，随 `cworker` 系统服务在独立端口（默认 `127.0.0.1:19002`）启动 Streamable HTTP MCP 端点（`/mcp`），未登记在 `nodes.json` 的节点/URL 一律拒绝（SSRF 防护）。
+* **鉴权模型**：OAuth 2.1 授权码 + 强制 PKCE S256 + 高熵 `client_secret`（`~/.cworker/mcp.json` 与 `~/.cworker/mcp_tokens.json` 仅存 SHA-256 哈希；客户端增删免重启即时生效，`enable`/`disable` 改端口或开关需 `cw service restart` 或 `--restart`）。
+* **常用指令**：`cw mcp enable --public-url https://mcp.example.com [--bind 127.0.0.1:19002] [--restart]`、`cw mcp disable [--restart]`、`cw mcp status`、`cw mcp serve`、`cw mcp client add|list|remove`（无 `ls`/`rm` 别名）。
+* **工具运行语义**：`run_command` 默认 `wait=true`、超时 `120s`（上限 `300s`），超时/取消/断流**不强杀任务**，保留后台 `job_id` 与日志；单次输出上限 `64KB`，截断时保留远端 `output.log` 供 `get_job_logs` 分页拉取。

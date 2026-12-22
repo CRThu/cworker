@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
+	mcpserver "cworker/pkg/mcp"
 	"cworker/pkg/protocol"
 	"cworker/pkg/worker"
 	"github.com/kardianos/service"
@@ -28,6 +32,7 @@ type serviceProgram struct {
 	cfg    worker.Config
 	w      *worker.Worker
 	cancel context.CancelFunc
+	wg     sync.WaitGroup
 }
 
 func (p *serviceProgram) Start(s service.Service) error {
@@ -36,13 +41,45 @@ func (p *serviceProgram) Start(s service.Service) error {
 
 	w, err := worker.NewWorker(p.cfg)
 	if err != nil {
+		cancel()
 		return err
 	}
 	p.w = w
 
+	p.wg.Add(1)
 	go func() {
+		defer p.wg.Done()
 		_ = p.w.Start(ctx)
 	}()
+
+	// 按节点显式启用 MCP：仅当 dataDir/mcp.json 存在且 enabled=true 时，在同服务进程内独立端口拉起
+	if p.cfg.DataDir != "" {
+		cfgStore := mcpserver.NewConfigStore(p.cfg.DataDir)
+		mcpCfg, err := cfgStore.Load()
+		if err != nil {
+			slog.Error("load mcp config failed, skipping embedded mcp server", "err", err)
+		} else if mcpCfg.Enabled {
+			if _, err := mcpserver.ValidatePublicURL(mcpCfg.PublicURL); err != nil {
+				slog.Error("invalid mcp public_url, skipping embedded mcp server", "err", err)
+			} else {
+				mcpSrv, err := mcpserver.NewServer(mcpserver.ServerOptions{
+					DataDir: p.cfg.DataDir,
+					Bind:    mcpCfg.Bind,
+				})
+				if err != nil {
+					slog.Error("init embedded mcp server failed", "err", err)
+				} else {
+					p.wg.Add(1)
+					go func() {
+						defer p.wg.Done()
+						if err := mcpSrv.Start(ctx); err != nil {
+							slog.Error("embedded mcp server exited with error", "err", err)
+						}
+					}()
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -50,22 +87,27 @@ func (p *serviceProgram) Stop(s service.Service) error {
 	if p.cancel != nil {
 		p.cancel()
 	}
+	done := make(chan struct{})
+	go func() {
+		p.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(6 * time.Second):
+		slog.Warn("timed out waiting for service goroutines to stop")
+	}
 	return nil
 }
 
 func getDeployedExePath() (string, string) {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		homeDir = "."
-	}
-	binDir := filepath.Join(homeDir, protocol.DefaultDataDirName, "bin")
+	binDir := filepath.Join(protocol.DefaultDataDir(), "bin")
 	targetExe := filepath.Join(binDir, "cw.exe")
 	return binDir, targetExe
 }
 
 func getServiceConfig(targetExe string) *service.Config {
-	homeDir, _ := os.UserHomeDir()
-	dataDir := filepath.Join(homeDir, protocol.DefaultDataDirName)
+	dataDir := protocol.DefaultDataDir()
 
 	args := []string{"worker", "--data-dir", dataDir}
 	if svcPort != 0 {
@@ -236,14 +278,19 @@ func removeDirFromUserPath(dir string) error {
 	return nil
 }
 
-// configureFirewallRule 自动调用 netsh 配置放行规则
-func configureFirewallRule(exePath string) error {
+// configureFirewallRule 自动调用 netsh 配置仅放行 Worker 端口的入站规则（避免全端口放行误暴露内部 MCP 等端口）
+func configureFirewallRule(exePath string, port int) error {
+	if port <= 0 {
+		port = protocol.DefaultPort
+	}
 	_ = exec.Command("netsh.exe", "advfirewall", "firewall", "delete", "rule", "name=cworker").Run()
 
 	cmd := exec.Command("netsh.exe", "advfirewall", "firewall", "add", "rule",
 		"name=cworker",
 		"dir=in",
 		"action=allow",
+		"protocol=TCP",
+		fmt.Sprintf("localport=%d", port),
 		fmt.Sprintf("program=%s", exePath),
 		"enable=yes",
 		"description=cworker - Distributed Agent Service",
@@ -258,6 +305,15 @@ func configureFirewallRule(exePath string) error {
 // removeFirewallRule 卸载服务时清理防火墙入站规则
 func removeFirewallRule() {
 	_ = exec.Command("netsh.exe", "advfirewall", "firewall", "delete", "rule", "name=cworker").Run()
+}
+
+func newCworkerService() (service.Service, string, error) {
+	binDir, targetExe := getDeployedExePath()
+	s, err := service.New(&serviceProgram{}, getServiceConfig(targetExe))
+	if err != nil {
+		return nil, binDir, err
+	}
+	return s, binDir, nil
 }
 
 var serviceCmd = &cobra.Command{
@@ -297,8 +353,8 @@ var serviceInstallCmd = &cobra.Command{
 			fmt.Println("[OK] 3. Windows SCM failure recovery configured (1000ms auto-restart).")
 		}
 
-		// 4. 自动配置 Windows Defender 防火墙入站放行
-		if err := configureFirewallRule(targetExe); err != nil {
+		// 4. 自动配置 Windows Defender 防火墙入站放行（仅放行 Worker 端口）
+		if err := configureFirewallRule(targetExe, svcPort); err != nil {
 			fmt.Printf("[WARN] Note: could not add firewall rule automatically: %v\n", err)
 		} else {
 			fmt.Println("[OK] 4. Windows Firewall inbound rule 'cworker' created.")
@@ -312,8 +368,7 @@ var serviceInstallCmd = &cobra.Command{
 		}
 
 		// 6. 自动预置或读取 Token 并打印连接提示
-		homeDir, _ := os.UserHomeDir()
-		dataDir := filepath.Join(homeDir, protocol.DefaultDataDirName)
+		dataDir := protocol.DefaultDataDir()
 		tokenStr, err := worker.LoadOrCreateToken(dataDir)
 		if err != nil {
 			return fmt.Errorf("load or create token failed: %w", err)
@@ -341,9 +396,7 @@ var serviceUninstallCmd = &cobra.Command{
 	Use:   "uninstall",
 	Short: "卸载 Windows 系统服务并逆向复原防火墙与环境变量",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		binDir, targetExe := getDeployedExePath()
-
-		s, err := service.New(&serviceProgram{}, getServiceConfig(targetExe))
+		s, binDir, err := newCworkerService()
 		if err != nil {
 			return err
 		}
@@ -370,9 +423,7 @@ var serviceStartCmd = &cobra.Command{
 	Use:   "start",
 	Short: "启动 Windows 系统服务 (带单例与运行状态判断)",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		_, targetExe := getDeployedExePath()
-
-		s, err := service.New(&serviceProgram{}, getServiceConfig(targetExe))
+		s, _, err := newCworkerService()
 		if err != nil {
 			return err
 		}
@@ -395,9 +446,7 @@ var serviceStopCmd = &cobra.Command{
 	Use:   "stop",
 	Short: "停止 Windows 系统服务",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		_, targetExe := getDeployedExePath()
-
-		s, err := service.New(&serviceProgram{}, getServiceConfig(targetExe))
+		s, _, err := newCworkerService()
 		if err != nil {
 			return err
 		}
@@ -416,13 +465,28 @@ var serviceStopCmd = &cobra.Command{
 	},
 }
 
+var serviceRestartCmd = &cobra.Command{
+	Use:   "restart",
+	Short: "重启 Windows 系统服务",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		s, _, err := newCworkerService()
+		if err != nil {
+			return err
+		}
+
+		if err := s.Restart(); err != nil {
+			return fmt.Errorf("restart service failed: %w", err)
+		}
+		fmt.Println("[OK] Windows Service restarted successfully.")
+		return nil
+	},
+}
+
 var serviceStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "查看 Windows 系统服务状态",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		_, targetExe := getDeployedExePath()
-
-		s, err := service.New(&serviceProgram{}, getServiceConfig(targetExe))
+		s, _, err := newCworkerService()
 		if err != nil {
 			return err
 		}
@@ -450,6 +514,7 @@ func init() {
 	serviceCmd.AddCommand(serviceUninstallCmd)
 	serviceCmd.AddCommand(serviceStartCmd)
 	serviceCmd.AddCommand(serviceStopCmd)
+	serviceCmd.AddCommand(serviceRestartCmd)
 	serviceCmd.AddCommand(serviceStatusCmd)
 	RootCmd.AddCommand(serviceCmd)
 }

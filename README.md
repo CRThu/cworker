@@ -211,7 +211,13 @@ cw ui
 | `cw worker [--port port]` | 前台启动节点服务（适用于临时调试排查） |
 | `cw service install [--port port]` | 部署至 `~/.cworker/bin`、放行防火墙并注册系统服务（需管理员权限） |
 | `cw service uninstall` | 卸载系统服务并复原防火墙与环境变量（需管理员权限） |
-| `cw service start / stop / status` | Windows 系统服务生命周期启停与状态查询（需管理员权限） |
+| `cw service start / stop / restart / status` | Windows 系统服务生命周期启停、重启与状态查询（需管理员权限） |
+| `cw mcp enable --public-url <https://origin> [--bind host:port] [--restart]` | 开启内建远端 MCP 服务（默认监听 `127.0.0.1:19002`，写入 `~/.cworker/mcp.json`；Docker Caddy 反代需显式指定 `--bind 0.0.0.0:19002` 并配防火墙） |
+| `cw mcp disable [--restart]` | 关闭远端 MCP 开关（保留已有客户端凭证） |
+| `cw mcp status` | 查看当前节点 MCP 配置与开关状态 |
+| `cw mcp serve [--bind host:port]` | 前台临时启动 MCP 服务（适合本地调试；服务已启用时打印端口冲突提示） |
+| `cw mcp client add <label> [--redirect-uri <url>]` | 生成 OAuth 2.1 `client_id` / `client_secret`（密钥仅本次明文输出，落盘 SHA-256 哈希，即时生效免重启） |
+| `cw mcp client list` / `cw mcp client remove <label-or-id>` | 列出已登记 OAuth 客户端 / 移除客户端并立即吊销其全部 Token（即时生效免重启） |
 
 ### 2. 任务调度与进程控制
 | 命令 | 说明 |
@@ -283,6 +289,7 @@ cworker/
 │   ├── logstream/        # WebSocket 广播式日志流分发
 │   ├── pathutil/         # Windows 物理路径与 node:path 强类型智能归一化
 │   ├── ui/               # 本地 Web 控制台 HTTP 服务与嵌入式产物 (dist/*)
+│   ├── mcp/              # 内建远端 MCP Server (Streamable HTTP + OAuth 2.1 / PKCE S256)
 │   └── protocol/         # 核心通信协议契约 (SSOT)
 ├── web/                  # 前端现代化 SPA 控制台工程 (Svelte 5 + TS + Vite + Bun)
 ├── .agents/skills/cworker/ # AI Agent 技能定义
@@ -296,6 +303,8 @@ cworker/
 ├── bin\
 │   └── cw.exe            # 独立生产服务副本 (避免开发调试锁死占用)
 ├── nodes.json            # 已知节点账本 (名称、直连地址与 Token)
+├── mcp.json              # 远端 MCP 开关、监听地址、public_url 与 OAuth 客户端哈希账本
+├── mcp_tokens.json       # MCP 运行时已签发 OAuth Access/Refresh Token 哈希账本
 ├── token                 # 本机 Worker 安全 Token
 ├── daemon.log            # Windows 后台系统服务守护日志
 └── jobs\

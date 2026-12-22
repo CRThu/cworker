@@ -237,9 +237,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 提取本机名片信息
-	homeDir, _ := os.UserHomeDir()
-	dataDir := filepath.Join(homeDir, protocol.DefaultDataDirName)
-	token, _ := worker.LoadOrCreateToken(dataDir)
+	token, _ := worker.LoadOrCreateToken(protocol.DefaultDataDir())
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "local-node"
@@ -279,9 +277,7 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		knownMap, _ := s.cli.LoadKnownNodes()
-		homeDir, _ := os.UserHomeDir()
-		dataDir := filepath.Join(homeDir, protocol.DefaultDataDirName)
-		localToken, _ := worker.LoadOrCreateToken(dataDir)
+		localToken, _ := worker.LoadOrCreateToken(protocol.DefaultDataDir())
 		hostname, _ := os.Hostname()
 
 		var knownList []protocol.KnownNode

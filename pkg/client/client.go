@@ -33,6 +33,14 @@ type ClientOption func(*clientConfig)
 
 type clientConfig struct {
 	proxyCfg netutil.ProxyConfig
+	dataDir  string
+}
+
+// WithDataDir 显式指定本地数据目录 (用于服务模式或测试隔离，默认 ~/.cworker)
+func WithDataDir(dir string) ClientOption {
+	return func(c *clientConfig) {
+		c.dataDir = dir
+	}
 }
 
 // WithProxy 指定显式代理地址 (http://, https://, socks5://)
@@ -70,11 +78,10 @@ func NewClient(opts ...ClientOption) *Client {
 		opt(&cfg)
 	}
 
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = "."
+	dataDir := cfg.dataDir
+	if dataDir == "" {
+		dataDir = protocol.DefaultDataDir()
 	}
-	dataDir := filepath.Join(home, protocol.DefaultDataDirName)
 	_ = os.MkdirAll(dataDir, 0755)
 
 	// 集群节点间通信（RPC、日志与文件传输）默认物理直连（无代理），天然绝缘 Tailscale CGNAT 劫持、死代理残留与大文件代理内存缓冲；
@@ -169,7 +176,10 @@ type ResolvedTarget struct {
 
 // ResolveWorker 核心动态寻址：查账本 -> 动态 DNS/MagicDNS 解析 -> 获取最新物理 IP 与 Token
 func (c *Client) ResolveWorker(targetName string, explicitToken string) (*ResolvedTarget, error) {
-	nodes, _ := c.LoadKnownNodes()
+	nodes, err := c.LoadKnownNodes()
+	if err != nil && targetName != "" {
+		return nil, fmt.Errorf("load known nodes ledger failed: %w", err)
+	}
 
 	var targetStr string
 	var token string
@@ -951,45 +961,58 @@ func (c *Client) GetLogsNode(node string, jobID string, lines int) (string, erro
 	return c.GetLogsNodeWithContext(context.Background(), node, jobID, lines)
 }
 
-// GetLogsWithOptionsWithContext 带切片选项与 Context 支持的日志查询 (支持 head/tail/range/all)
-func (c *Client) GetLogsWithOptionsWithContext(ctx context.Context, node string, jobID string, opts protocol.TextSliceOptions) (string, error) {
+func applySliceQueryParams(q url.Values, opts protocol.TextSliceOptions) {
+	if opts.All {
+		q.Set("all", "true")
+	}
+	if opts.Tail > 0 {
+		q.Set("tail", strconv.Itoa(opts.Tail))
+	}
+	if opts.Head > 0 {
+		q.Set("head", strconv.Itoa(opts.Head))
+	}
+	if opts.LineRange != "" {
+		q.Set("range", opts.LineRange)
+	}
+}
+
+// GetLogsToWriterWithContext 流式将带切片选项的日志写入指定 Writer（防止巨量日志在客户端全量缓冲 OOM）
+func (c *Client) GetLogsToWriterWithContext(ctx context.Context, node string, jobID string, opts protocol.TextSliceOptions, w io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	rt, err := c.resolveTargetForJobWithContext(ctx, node, jobID)
 	if err != nil {
-		return "", err
+		return err
 	}
 
 	queryParams := url.Values{}
 	queryParams.Set("job_id", jobID)
-	if opts.All {
-		queryParams.Set("all", "true")
-	}
-	if opts.Tail > 0 {
-		queryParams.Set("tail", strconv.Itoa(opts.Tail))
-	}
-	if opts.Head > 0 {
-		queryParams.Set("head", strconv.Itoa(opts.Head))
-	}
-	if opts.LineRange != "" {
-		queryParams.Set("range", opts.LineRange)
-	}
+	applySliceQueryParams(queryParams, opts)
 
 	path := fmt.Sprintf("/api/v1/jobs/logs?%s", queryParams.Encode())
 	resp, err := c.doStreamRequestWithContext(ctx, rt, http.MethodGet, path, nil)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("get logs failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("get logs failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	data, err := io.ReadAll(resp.Body)
-	return string(data), err
+	_, err = io.Copy(w, resp.Body)
+	return err
+}
+
+// GetLogsWithOptionsWithContext 带切片选项与 Context 支持的日志查询 (支持 head/tail/range/all)
+func (c *Client) GetLogsWithOptionsWithContext(ctx context.Context, node string, jobID string, opts protocol.TextSliceOptions) (string, error) {
+	var buf bytes.Buffer
+	if err := c.GetLogsToWriterWithContext(ctx, node, jobID, opts, &buf); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
 }
 
 // GetLogsNodeWithContext 带 Context 支持的指定节点日志查询
@@ -1713,18 +1736,7 @@ func (c *Client) CatWithSlice(ctx context.Context, node, path string, opts proto
 
 	queryParams := url.Values{}
 	queryParams.Set("path", path)
-	if opts.All {
-		queryParams.Set("all", "true")
-	}
-	if opts.Tail > 0 {
-		queryParams.Set("tail", strconv.Itoa(opts.Tail))
-	}
-	if opts.Head > 0 {
-		queryParams.Set("head", strconv.Itoa(opts.Head))
-	}
-	if opts.LineRange != "" {
-		queryParams.Set("range", opts.LineRange)
-	}
+	applySliceQueryParams(queryParams, opts)
 
 	catURL := fmt.Sprintf("/api/v1/fs/cat?%s", queryParams.Encode())
 	resp, err := c.doStreamRequestWithContext(ctx, rt, http.MethodGet, catURL, nil)
@@ -1738,18 +1750,20 @@ func (c *Client) CatWithSlice(ctx context.Context, node, path string, opts proto
 		return err
 	}
 
-	// 防御性优雅降级：若远端 Worker 是未升级老版本 (返回 404 Not Found)，回退到全量下载并在客户端安全切片
+	// 防御性优雅降级：若远端 Worker 是未升级老版本 (返回 404 Not Found)，直接流式落盘至临时文件再切片，零全量内存缓冲
 	if resp.StatusCode == http.StatusNotFound {
-		var tmpBuf bytes.Buffer
-		if dErr := c.DownloadFileWithContext(ctx, node, path, &tmpBuf); dErr == nil {
-			tmpFile, tErr := os.CreateTemp("", "cworker-cat-fallback-*.tmp")
-			if tErr == nil {
-				defer os.Remove(tmpFile.Name())
-				defer tmpFile.Close()
-				_, _ = tmpFile.Write(tmpBuf.Bytes())
+		tmpFile, tErr := os.CreateTemp("", "cworker-cat-fallback-*.tmp")
+		if tErr == nil {
+			defer os.Remove(tmpFile.Name())
+			defer tmpFile.Close()
+			if dErr := c.DownloadFileWithContext(ctx, node, path, tmpFile); dErr == nil {
+				var fileSize int64
+				if stat, sStatErr := tmpFile.Stat(); sStatErr == nil {
+					fileSize = stat.Size()
+				}
 				truncated, sErr := fsengine.SliceFile(tmpFile, opts, w)
 				if sErr == nil && truncated {
-					sizeMB := float64(tmpBuf.Len()) / (1024 * 1024)
+					sizeMB := float64(fileSize) / (1024 * 1024)
 					_, _ = fmt.Fprintf(w, "\n[NOTICE] File size (%.2f MB) exceeds 1 MB limit. Truncated to last 100 lines. Use -n, --head, -L, or --all to override.\n", sizeMB)
 				}
 				return sErr
